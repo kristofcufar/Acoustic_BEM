@@ -68,10 +68,8 @@ class BEMSolver:
         Returns:
             dict[str, np.ndarray]: Assembled matrices.
         """
-        A: dict[str, np.ndarray] = {}
-        for op in ops:
-            A[op] = self.assembler.assemble(op, verbose=verbose)
-        return A
+        # One fused pass over all operators (shared kernel evaluations).
+        return self.assembler.assemble_many(tuple(ops), verbose=verbose)
 
     def solve_direct(self,
                      matrices: dict[str, np.ndarray] | None = None,
@@ -155,6 +153,7 @@ class BEMSolver:
                             jump_coeff: np.ndarray | None = None,
                             alpha: complex = 1j,
                             verbose: bool = True,
+                            hbie_jump: float | np.ndarray = 0.5,
                             ) -> np.ndarray:
         """
         Solve the BIE via the Burton–Miller combined formulation.
@@ -163,11 +162,17 @@ class BEMSolver:
         and its normal-derivative equation to remove spurious resonances.
 
         The combined equation is taken (for exterior problems) in the form:
-            (D - C) φ + α N φ = S q + α (C + K') q,
-            [(D - C) + α N] φ = [S + α (C + K')] q
+            (D - C) φ + α N φ = S q + α (C_h + K') q,
+            [(D - C) + α N] φ = [S + α (C_h + K')] q
 
-        where C is the double-layer jump term (typically 0.5·I on closed smooth
-        surfaces).
+        where C is the double-layer (CBIE) jump term and C_h the jump term of
+        the hypersingular equation (HBIE). On smooth surfaces both are 0.5.
+        For continuous elements collocated at mesh vertices, C follows the
+        solid angle of the faceted mesh, while K' is evaluated with the facet
+        normal on the elements adjacent to x (zero contribution), which is
+        consistent with C_h = 0.5.
+
+        A good choice for the coupling is α = i/k.
             S  : single layer (G)
             D  : double layer (∂G/∂n_y)
             K' : adjoint double layer (∂G/∂n_x)
@@ -185,6 +190,8 @@ class BEMSolver:
                 to 0.5.
             alpha (complex): Coupling parameter α. Defaults to 1j.
             verbose (bool): Show progress information.
+            hbie_jump (float | np.ndarray): Jump term C_h of the HBIE.
+                Defaults to 0.5.
 
         Returns:
             np.ndarray: Solution vector (φ for Neumann input, 
@@ -213,13 +220,14 @@ class BEMSolver:
         Kp = matrices["Kp"]
         N  = matrices["NReg"]  # Use regularized hypersingular
 
-        # Build jump coefficient matrix
+        # Build jump coefficient matrices (CBIE and HBIE)
         C = self._build_jump_matrix(jump_coeff)
+        Ch = self._free_term(hbie_jump)
 
         if bc_type == "Neumann":
             q = bc_values.astype(complex, copy=False)
             A_sys = (D - C) + alpha * N
-            rhs = (S + alpha * (C + Kp)) @ q
+            rhs = (S + alpha * (Ch + Kp)) @ q
             
             if self.is_overdetermined:
                 phi, _, _, _ = np.linalg.lstsq(A_sys, rhs, rcond=None)
@@ -232,7 +240,7 @@ class BEMSolver:
 
         if bc_type == "Dirichlet":
             phi = bc_values.astype(complex, copy=False)
-            A_sys = S + alpha * (C + Kp)
+            A_sys = S + alpha * (Ch + Kp)
             rhs = (D - C + alpha * N) @ phi
             
             if self.is_overdetermined:
@@ -413,21 +421,19 @@ class BEMSolver:
                 to use defaults.
                 
         Returns:
-            np.ndarray: Diagonal matrix C, shape (num_dofs, num_dofs)
+            np.ndarray: Matrix C, shape (num_collocation, num_dofs). For
+            discontinuous elements C = diag(c) P, where P interpolates the
+            DOF values to the collocation points.
         """
         num_dofs = self.element_mesh.num_dofs
-        
+
         if jump_coeff is not None:
-            if jump_coeff.shape[0] != num_dofs:
-                raise ValueError(f"jump_coeff size {jump_coeff.shape[0]} "
-                               f"does not match num_dofs {num_dofs}")
-            return np.diag(jump_coeff)
-        
+            return self._free_term(np.asarray(jump_coeff))
+
         # Use defaults
         if self.is_discontinuous:
-            # For discontinuous elements on smooth closed surfaces, use 0.5
-            # (collocation points are interior, not on boundary)
-            return 0.5 * np.eye(num_dofs, dtype=complex)
+            # Collocation points are interior to flat elements: c = 0.5
+            return self._free_term(0.5)
         else:
             # For continuous elements, try to use solid angle computation
             try:
@@ -437,7 +443,37 @@ class BEMSolver:
             except AttributeError:
                 # Fallback to 0.5 if not available
                 return 0.5 * np.eye(num_dofs, dtype=complex)
-    
+
+    def _free_term(self, coeff: float | np.ndarray) -> np.ndarray:
+        """
+        Free-term matrix c(x_i) φ(x_i) at the collocation points.
+
+        Continuous elements collocate at the DOF nodes: diag(c).
+        Discontinuous elements: diag(c) P, with P the interpolation of the
+        DOF values to the (interior) collocation points.
+
+        Args:
+            coeff (float | np.ndarray): Scalar or one value per collocation
+                point.
+
+        Returns:
+            np.ndarray: Matrix of shape (num_collocation, num_dofs).
+        """
+        if self.is_discontinuous:
+            if not hasattr(self, "_P_interp"):
+                self._P_interp = \
+                    self.element_mesh.collocation_interpolation_matrix()
+            P = self._P_interp
+            c = np.broadcast_to(np.asarray(coeff, dtype=complex),
+                                (P.shape[0],))
+            return c[:, None] * P
+        num_dofs = self.element_mesh.num_dofs
+        c = np.asarray(coeff, dtype=complex)
+        if c.ndim and c.shape[0] != num_dofs:
+            raise ValueError(f"jump coefficient size {c.shape[0]} does not "
+                             f"match num_dofs {num_dofs}")
+        return np.diag(np.broadcast_to(c, (num_dofs,)))
+
     def __repr__(self) -> str:
         overdetermined_str = " (overdetermined)" if self.is_overdetermined else ""
         return (f"BEMSolver(element_type='{self.element_type}'{overdetermined_str}, "

@@ -158,13 +158,16 @@ class Mesh:
         Compute jump coefficients C(x) for the double-layer operator. Uses the
         Van Oosterom and Strackee method to compute the solid angle.
 
-        For each node, compute the interior solid angle Ω(x) subtended by
-        the adjacent triangular elements, then set
+        For each node, compute the interior solid angle Ω_int(x) of the body
+        at x (the solid angle subtended by the adjacent triangles, seen from
+        a point just outside the surface). For the exterior problem the free
+        term of the CBIE (D - C) φ = S q is
 
-            C(x) = Ω(x) / (4π).
+            C(x) = 1 - Ω_int(x) / (4π),
 
-        For smooth closed surfaces, this tends to 0.5 everywhere.
-        For open or non-smooth surfaces, values reflect the local geometry.
+        consistent with the principal value of D on flat facets
+        (D·1 = -Ω_int/(4π) for Laplace). For smooth closed surfaces this
+        tends to 0.5. At convex vertices of a faceted mesh it is > 0.5.
 
         Returns:
             np.ndarray: Jump coefficients, shape (num_nodes,).
@@ -197,7 +200,7 @@ class Mesh:
                          np.dot(r2, r0)*b)
                 angle = 2.0 * np.arctan2(triple, denom)
                 solid_angle += angle
-            coeff[i] = abs(solid_angle) / (4.0 * np.pi)
+            coeff[i] = 1.0 - abs(solid_angle) / (4.0 * np.pi)
         return coeff
     
     def _stack_components(self,

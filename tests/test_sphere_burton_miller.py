@@ -1,0 +1,133 @@
+"""
+Regression tests: exterior Neumann problem on a unit sphere against the exact
+solution phi = h_n(kr) Y_n (n = 0 monopole, n = 1 dipole).
+
+Covers the direct CBIE and the Burton-Miller formulation for continuous and
+discontinuous P1 elements.
+"""
+import numpy as np
+import pytest
+from scipy.special import spherical_jn, spherical_yn
+
+from acoustic_BEM import (Body, Field, Mesh, ElementIntegratorCollocation,
+                          ContinuousP1Mesh, DiscontinuousP1Mesh, BEMSolver)
+from acoustic_BEM.matrix_assembly import (ContinuousAssembler,
+                                          DiscontinuousAssembler)
+
+C0 = 343.0
+FREQ = 150.0          # ka = 2.75 for a = 1 m
+
+
+def icosphere(levels):
+    t = (1 + 5 ** 0.5) / 2
+    V = np.array([[-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0],
+                  [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t],
+                  [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1]], float)
+    V /= np.linalg.norm(V, axis=1)[:, None]
+    F = np.array([[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+                  [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+                  [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+                  [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]])
+    for _ in range(levels):
+        V = list(V)
+        cache = {}
+        newF = []
+
+        def mid(i, j):
+            key = (min(i, j), max(i, j))
+            if key not in cache:
+                m = (V[i] + V[j]) / 2
+                V.append(m / np.linalg.norm(m))
+                cache[key] = len(V) - 1
+            return cache[key]
+
+        for a, b, c in F:
+            ab, bc, ca = mid(a, b), mid(b, c), mid(c, a)
+            newF += [[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]]
+        V = np.array(V)
+        F = np.array(newF)
+    return V, F
+
+
+def hn(n, x, derivative=False):
+    return (spherical_jn(n, x, derivative)
+            + 1j * spherical_yn(n, x, derivative))
+
+
+def Y(n, pts):
+    if n == 0:
+        return np.ones(len(pts))
+    return pts[:, 2] / np.linalg.norm(pts, axis=1)
+
+
+def setup(kind, levels):
+    V, F = icosphere(levels)
+    body = Body(V, F, Neumann_BC=np.ones(len(V), complex), Dirichlet_BC=None,
+                frequency=FREQ)
+    mesh = Mesh(body, None, Field(c0=C0))
+    integ = ElementIntegratorCollocation(k=mesh.k)
+    if kind == "C":
+        asm = ContinuousAssembler(ContinuousP1Mesh(mesh), integ)
+        dof_pts = mesh.mesh_nodes
+    else:
+        em = DiscontinuousP1Mesh(mesh)  # default shift: Gauss points
+        asm = DiscontinuousAssembler(em, integ, precompute_telles=False)
+        dof_pts = em.dof_coordinates
+    solver = BEMSolver(asm)
+    M = solver.assemble_matrices(ops=("S", "D", "Kp", "NReg"), verbose=False)
+    return mesh, solver, M, dof_pts
+
+
+def rel_errors(kind, levels=2):
+    mesh, solver, M, dof_pts = setup(kind, levels)
+    ka = mesh.k
+    errs = {}
+    for n in (0, 1):
+        phi_ex = hn(n, ka) * Y(n, dof_pts)
+        mesh.Neumann_BC = ka * hn(n, ka, True) * Y(n, mesh.mesh_nodes)
+        sols = {
+            "direct": solver.solve_direct(M, verbose=False),
+            "bm_1j": solver.solve_burton_miller(M, alpha=1j, verbose=False),
+            "bm_ik": solver.solve_burton_miller(M, alpha=1j / ka,
+                                                verbose=False),
+        }
+        for name, phi in sols.items():
+            errs[(n, name)] = (np.linalg.norm(phi - phi_ex)
+                               / np.linalg.norm(phi_ex))
+    return errs
+
+
+@pytest.fixture(scope="module")
+def dc_errors():
+    return rel_errors("DC")
+
+
+@pytest.fixture(scope="module")
+def c_errors():
+    return rel_errors("C")
+
+
+def test_jump_coefficient_exterior():
+    """Exterior CBIE free term at convex vertices is 1 - Ω_int/4π > 0.5."""
+    V, F = icosphere(2)
+    body = Body(V, F, Neumann_BC=np.ones(len(V)), Dirichlet_BC=None,
+                frequency=FREQ)
+    mesh = Mesh(body, None, Field(c0=C0))
+    assert np.all(mesh.jump_coefficients > 0.5)
+    assert np.all(mesh.jump_coefficients < 0.6)
+
+
+@pytest.mark.parametrize("n", [0, 1])
+@pytest.mark.parametrize("method", ["direct", "bm_1j", "bm_ik"])
+def test_discontinuous(dc_errors, n, method):
+    tol = {"direct": 0.03, "bm_1j": 0.05, "bm_ik": 0.03}[method]
+    assert dc_errors[(n, method)] < tol
+
+
+@pytest.mark.parametrize("n", [0, 1])
+@pytest.mark.parametrize("method", ["direct", "bm_1j", "bm_ik"])
+def test_continuous(c_errors, n, method):
+    # Continuous P1 collocated at vertices: the HBIE is only approximately
+    # valid at the C0 vertices, so BM is less accurate than with DC elements.
+    tol = {"direct": 0.08, "bm_1j": 0.25, "bm_ik": 0.12}[method]
+    assert c_errors[(n, method)] < tol

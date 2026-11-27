@@ -587,3 +587,221 @@ def barycentric_projection(x: np.ndarray,
             eta /= s
 
     return float(xi), float(eta)
+
+def polar_triangle_quad(x: np.ndarray,
+                        v0: np.ndarray,
+                        e1: np.ndarray,
+                        e2: np.ndarray,
+                        n_theta: int = 12,
+                        n_r: int = 12) -> dict:
+    """
+    Polar quadrature on a flat triangle around an interior point x.
+
+    The triangle is split into three sub-triangles (x, v_a, v_b), one per
+    edge. Each is parametrised by the angle θ (measured from the foot of the
+    perpendicular from x to the edge) and the radius ρ ∈ [0, R(θ)], with
+    R(θ) = h / cos θ. The area element ρ dρ dθ removes a 1/r singularity at
+    x. The angular data are returned as well, so that the Cauchy principal
+    value of 1/r² kernels can be evaluated analytically along each ray.
+
+    Args:
+        x (np.ndarray): Point inside the triangle (on its plane), shape (3,).
+        v0, e1, e2 (np.ndarray): Triangle vertex and edge vectors, shape (3,).
+        n_theta (int): Gauss points in θ per sub-triangle.
+        n_r (int): Gauss points in ρ per ray.
+
+    Returns:
+        dict with keys
+            "y"      : (Q, 3) physical quadrature points,
+            "w"      : (Q,) weights including the Jacobian ρ,
+            "rho"    : (Q,) distance |y - x|,
+            "e_hat"  : (Q, 3) unit vector (y - x)/|y - x|,
+            "xi_eta" : (Q, 2) reference coordinates of y,
+            "theta_e": (T, 3) ray directions ê(θ) for the angular rule,
+            "theta_R": (T,) ray lengths R(θ),
+            "theta_w": (T,) angular weights (sum = 2π).
+    """
+    verts = np.array([v0, v0 + e1, v0 + e2])
+    t_nodes, t_w = gauss_legendre_1d(n_theta)
+    r_nodes, r_w = gauss_legendre_1d(n_r)
+
+    ys, ws, rhos, es = [], [], [], []
+    th_e, th_R, th_w = [], [], []
+    for a in range(3):
+        va, vb = verts[a], verts[(a + 1) % 3]
+        d = vb - va
+        L = np.linalg.norm(d)
+        t = d / L
+        p = va + np.dot(x - va, t) * t
+        h = np.linalg.norm(p - x)
+        if h < 1e-14 * L:
+            continue  # x lies on this edge: sub-triangle has zero area
+        u = (p - x) / h
+        alpha_a = np.arctan2(np.dot(va - p, t), h)
+        alpha_b = np.arctan2(np.dot(vb - p, t), h)
+        span = alpha_b - alpha_a
+        theta = alpha_a + span * t_nodes
+        wt = abs(span) * t_w
+        e_theta = (np.cos(theta)[:, None] * u[None, :]
+                   + np.sin(theta)[:, None] * t[None, :])
+        R = h / np.cos(theta)
+
+        rho = R[:, None] * r_nodes[None, :]
+        w = (wt * R)[:, None] * r_w[None, :] * rho
+        y = x[None, None, :] + rho[:, :, None] * e_theta[:, None, :]
+
+        ys.append(y.reshape(-1, 3))
+        ws.append(w.ravel())
+        rhos.append(rho.ravel())
+        es.append(np.repeat(e_theta, n_r, axis=0))
+        th_e.append(e_theta)
+        th_R.append(R)
+        th_w.append(wt)
+
+    y = np.concatenate(ys)
+    # reference coordinates of y in (v0, e1, e2)
+    g11, g12, g22 = np.dot(e1, e1), np.dot(e1, e2), np.dot(e2, e2)
+    det = g11 * g22 - g12 * g12
+    b = y - v0
+    r1, r2 = b @ e1, b @ e2
+    xi_eta = np.stack([(g22 * r1 - g12 * r2) / det,
+                       (-g12 * r1 + g11 * r2) / det], axis=1)
+
+    return {"y": y,
+            "w": np.concatenate(ws),
+            "rho": np.concatenate(rhos),
+            "e_hat": np.concatenate(es),
+            "xi_eta": xi_eta,
+            "theta_e": np.concatenate(th_e),
+            "theta_R": np.concatenate(th_R),
+            "theta_w": np.concatenate(th_w)}
+
+
+
+# ============================================================================
+# Batched rules (one call per collocation row)
+# ============================================================================
+
+def barycentric_projection_batch(x: np.ndarray,
+                                 v0: np.ndarray,
+                                 e1: np.ndarray,
+                                 e2: np.ndarray) -> tuple[np.ndarray,
+                                                          np.ndarray]:
+    """
+    Vectorised version of :func:`barycentric_projection` (clamp=True).
+
+    Args:
+        x (np.ndarray): Point, shape (3,).
+        v0, e1, e2 (np.ndarray): Triangle geometry, shape (K, 3).
+
+    Returns:
+        (xi, eta): Arrays of shape (K,), clamped to the reference triangle.
+    """
+    b = x[None, :] - v0
+    g11 = np.einsum("ki,ki->k", e1, e1)
+    g12 = np.einsum("ki,ki->k", e1, e2)
+    g22 = np.einsum("ki,ki->k", e2, e2)
+    det = g11 * g22 - g12 * g12
+    bad = np.abs(det) < 1e-14
+    det = np.where(bad, 1.0, det)
+    r1 = np.einsum("ki,ki->k", b, e1)
+    r2 = np.einsum("ki,ki->k", b, e2)
+    xi = (g22 * r1 - g12 * r2) / det
+    eta = (-g12 * r1 + g11 * r2) / det
+    xi = np.maximum(xi, 0.0)
+    eta = np.maximum(eta, 0.0)
+    s = xi + eta
+    over = s > 1.0
+    xi = np.where(over, xi / np.where(over, s, 1.0), xi)
+    eta = np.where(over, eta / np.where(over, s, 1.0), eta)
+    xi = np.where(bad, 1.0 / 3.0, xi)
+    eta = np.where(bad, 1.0 / 3.0, eta)
+    return xi, eta
+
+
+def _telles_cubic_batch(u: np.ndarray,
+                        t0: np.ndarray,
+                        s0: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Vectorised :func:`telles_cubic_1d` for K singularity positions.
+
+    Args:
+        u (np.ndarray): Gauss-Legendre points on [0, 1], shape (n,).
+        t0, s0 (np.ndarray): Singularity and reference positions, shape (K,).
+
+    Returns:
+        (u_map, du): Arrays of shape (K, n). Falls back to the identity map
+        where the cubic is not monotone (as the scalar version does).
+    """
+    s2 = s0 * s0
+    s3 = s2 * s0
+    M = np.empty((len(t0), 3, 3))
+    M[:, 0, :] = 1.0
+    M[:, 1, 0], M[:, 1, 1], M[:, 1, 2] = s3, s2, s0
+    M[:, 2, 0], M[:, 2, 1], M[:, 2, 2] = 3 * s2, 2 * s0, 1.0
+    rhs = np.stack([np.ones_like(t0), t0, np.zeros_like(t0)], axis=1)
+    abc = np.linalg.solve(M, rhs[..., None])[..., 0]
+    a, b, c = abc[:, 0:1], abc[:, 1:2], abc[:, 2:3]
+    u_map = a * u**3 + b * u**2 + c * u
+    du = 3 * a * u**2 + 2 * b * u + c
+    bad = np.any(du <= 0, axis=1)
+    if np.any(bad):
+        u_map[bad] = u
+        du[bad] = 1.0
+    return u_map, du
+
+
+def telles_rule_batch(u_star: np.ndarray,
+                      v_star: np.ndarray,
+                      n_leg: int = 10) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Vectorised :func:`telles_rule` (sing_vert_int = 0) for K elements.
+
+    Args:
+        u_star, v_star (np.ndarray): Singularity coordinates, shape (K,).
+        n_leg (int): Gauss-Legendre points per direction.
+
+    Returns:
+        xi_eta (np.ndarray): Reference points, shape (K, n_leg², 2).
+        w (np.ndarray): Reference weights, shape (K, n_leg²).
+    """
+    nodes, wg = gauss_legendre_1d(n_leg)
+    u_map, du = _telles_cubic_batch(nodes, u_star,
+                                    np.clip(u_star, 0.1, 0.9))
+    v_map, dv = _telles_cubic_batch(nodes, v_star,
+                                    np.clip(v_star, 0.1, 0.9))
+    K = len(u_star)
+    XI = u_map[:, :, None] * (1.0 - v_map[:, None, :])
+    ETA = u_map[:, :, None] * v_map[:, None, :]
+    w = ((wg[:, None] * wg[None, :])[None]
+         * du[:, :, None] * dv[:, None, :] * u_map[:, :, None])
+    xi_eta = np.stack([XI.reshape(K, -1), ETA.reshape(K, -1)], axis=-1)
+    return xi_eta, w.reshape(K, -1)
+
+
+def map_to_physical_batch_rules(xi_eta: np.ndarray,
+                                v0: np.ndarray,
+                                e1: np.ndarray,
+                                e2: np.ndarray,
+                                w: np.ndarray) -> tuple[np.ndarray,
+                                                        np.ndarray,
+                                                        np.ndarray]:
+    """
+    Map per-element reference rules to physical space.
+
+    Args:
+        xi_eta (np.ndarray): Reference points, shape (K, Q, 2).
+        v0, e1, e2 (np.ndarray): Triangle geometry, shape (K, 3).
+        w (np.ndarray): Reference weights, shape (K, Q).
+
+    Returns:
+        y (K, Q, 3) physical points, w_phys (K, Q) physical weights,
+        N (K, Q, 3) P1 shape functions at the points.
+    """
+    xi = xi_eta[..., 0]
+    eta = xi_eta[..., 1]
+    y = (v0[:, None, :] + xi[..., None] * e1[:, None, :]
+         + eta[..., None] * e2[:, None, :])
+    a2 = np.linalg.norm(np.cross(e1, e2), axis=1)
+    N = np.stack([1.0 - xi - eta, xi, eta], axis=-1)
+    return y, w * a2[:, None], N

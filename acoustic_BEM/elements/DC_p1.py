@@ -34,7 +34,7 @@ class DiscontinuousP1Mesh:
     def __init__(self, 
                  base_mesh: BaseMesh,
                  collocation_strategy: str = "interior_shifted",
-                 shift_factor: float = 0.15):
+                 shift_factor: float = 0.5):
         """
         Initialize discontinuous P1 mesh.
         
@@ -49,7 +49,12 @@ class DiscontinuousP1Mesh:
                 - "vertex": Collocation at DOF vertices (can be unstable)
             shift_factor (float): For "interior_shifted", how far to shift
                 collocation points toward centroid (0.0 = at vertex, 
-                1.0 = at centroid). Typical: 0.1-0.2. Default: 0.15
+                1.0 = at centroid). Default 0.5 places the points at the
+                3-point Gauss rule positions (2/3, 1/6, 1/6), close to the
+                optimal (superconvergent) nodes for discontinuous elements
+                (Marburg & Schneider, J. Comput. Acoust. 11, 2003). Points
+                close to the vertices (small shift) make K' and N, and hence
+                Burton-Miller, converge only O(h).
         """
         self.mesh = base_mesh
         self.num_elements = base_mesh.num_elements
@@ -121,7 +126,7 @@ class DiscontinuousP1Mesh:
         For each vertex j of element e:
             x_coll = (1 - α) * x_vertex + α * x_centroid
         
-        where α = shift_factor (typically 0.1-0.2)
+        where α = shift_factor (default 0.5: Gauss points (2/3, 1/6, 1/6))
         
         This avoids singularities at geometric corners while maintaining
         a square 3M × 3M system.
@@ -187,6 +192,49 @@ class DiscontinuousP1Mesh:
             
         self.collocation_normals = np.array(coll_normals)
         
+    def collocation_owner(self) -> np.ndarray:
+        """
+        Element that contains each collocation point.
+
+        Returns:
+            np.ndarray: Element index per collocation point.
+        """
+        n = self.get_num_collocation_points()
+        if self.collocation_strategy == "centroid":
+            return np.arange(n)
+        return np.arange(n) // 3
+
+    def collocation_interpolation_matrix(self) -> np.ndarray:
+        """
+        Interpolation of the DOF values to the collocation points.
+
+        The P1 field at a collocation point x_c inside element e is
+        φ(x_c) = Σ_j N_j(x_c) φ_{e,j}. Free terms such as C φ(x_c) must use
+        this interpolated value, not the vertex DOF.
+
+        Returns:
+            np.ndarray: Dense matrix P, shape (num_collocation, num_dofs).
+        """
+        m = self.mesh
+        owner = self.collocation_owner()
+        x = self.collocation_points
+        v0, e1, e2 = m.v0[owner], m.e1[owner], m.e2[owner]
+        b = x - v0
+        g11 = np.einsum("ki,ki->k", e1, e1)
+        g12 = np.einsum("ki,ki->k", e1, e2)
+        g22 = np.einsum("ki,ki->k", e2, e2)
+        det = g11 * g22 - g12 * g12
+        r1 = np.einsum("ki,ki->k", b, e1)
+        r2 = np.einsum("ki,ki->k", b, e2)
+        xi = (g22 * r1 - g12 * r2) / det
+        eta = (-g12 * r1 + g11 * r2) / det
+        N = np.stack([1.0 - xi - eta, xi, eta], axis=1)
+        P = np.zeros((len(owner), self.num_dofs))
+        rows = np.repeat(np.arange(len(owner)), 3)
+        cols = self.element_to_dof[owner].ravel()
+        P[rows, cols] = N.ravel()
+        return P
+
     def get_dof_in_element(self, elem_idx: int) -> np.ndarray:
         """
         Get DOF indices for a given element.
