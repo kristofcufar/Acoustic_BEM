@@ -21,7 +21,7 @@ Conventions:
 import math
 
 import numpy as np
-from numba import njit
+from numba import njit, prange
 
 OP_ORDER = ("S", "D", "Kp", "N", "NReg")
 OP_BITS = {"S": 1, "D": 2, "Kp": 4, "N": 8, "NReg": 16}
@@ -32,7 +32,13 @@ FOUR_PI = 4.0 * math.pi
 
 # error_model="numpy": division by zero gives inf/nan as in the NumPy path
 # (no ZeroDivisionError), and numba can skip the per-division checks.
-_jit = njit(cache=True, error_model="numpy")
+_jit = njit(cache=True, error_model="numpy", nogil=True)
+# Row drivers: one row per prange iteration. Rows are independent and
+# every row runs the same compiled row body, so the parallel result is
+# bit-identical to the serial driver.
+_jit_par = njit(cache=True, error_model="numpy", parallel=True,
+                nogil=True)
+_jit_inline = njit(cache=True, error_model="numpy", inline="always")
 
 
 def ops_to_mask(ops) -> int:
@@ -47,21 +53,23 @@ def ops_to_mask(ops) -> int:
 # Kernel and per-element accumulation
 # ---------------------------------------------------------------------------
 
-@_jit
-def _green(r, k):
+@_jit_inline
+def _green(r, inv_r, k):
     """
-    G = exp(ikr)/(4πr) and dG/dr = G (ik - 1/r).
+    G = exp(ikr)/(4πr) and dG/dr = G (ik - 1/r), with inv_r = 1/r.
 
     Complex values are only multiplied by real reciprocals: numba's complex
     division raises ZeroDivisionError even with error_model="numpy", while
-    the NumPy path returns inf/nan.
+    the NumPy path returns inf/nan. The caller computes 1/r once and the
+    kernels multiply by it (one division per point; differs from the
+    NumPy path by round-off only).
     """
     kr = k * r
-    G = complex(math.cos(kr), math.sin(kr)) * (1.0 / (FOUR_PI * r))
-    return G, G * complex(-1.0 / r, k)
+    G = complex(math.cos(kr), math.sin(kr)) * (inv_r * (1.0 / FOUR_PI))
+    return G, G * complex(-inv_r, k)
 
 
-@_jit
+@_jit_inline
 def element_ops(mask, k, x, nx, y, w, N, ny, gradN, acc):
     """
     All requested operators on one element; adds to ``acc`` (5, 3).
@@ -96,10 +104,11 @@ def element_ops(mask, k, x, nx, y, w, N, ny, gradN, acc):
         r = math.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
         if r == 0.0:
             r = 1e-16
-        h0 = d0 / r
-        h1 = d1 / r
-        h2 = d2 / r
-        G, dGr = _green(r, k)
+        inv_r = 1.0 / r
+        h0 = d0 * inv_r
+        h1 = d1 * inv_r
+        h2 = d2 * inv_r
+        G, dGr = _green(r, inv_r, k)
         wq = w[q]
         N0 = N[q, 0]
         N1 = N[q, 1]
@@ -122,8 +131,8 @@ def element_ops(mask, k, x, nx, y, w, N, ny, gradN, acc):
             acc[I_KP, 1] += f * N1
             acc[I_KP, 2] += f * N2
         if mask & M_N:
-            d2Gr = complex(-k2 + 2.0 / (r * r), -2.0 * k / r) * G
-            f = (-d2Gr * rnx * rny - (dGr * (1.0 / r)) * (nxny - rnx * rny)) * wq
+            d2Gr = complex(-k2 + 2.0 * inv_r * inv_r, -2.0 * k * inv_r) * G
+            f = (-d2Gr * rnx * rny - (dGr * inv_r) * (nxny - rnx * rny)) * wq
             acc[I_N, 0] += f * N0
             acc[I_N, 1] += f * N1
             acc[I_N, 2] += f * N2
@@ -158,7 +167,7 @@ def triangle_area2(e1, e2):
     return math.sqrt(c0 * c0 + c1 * c1 + c2 * c2)
 
 
-@_jit
+@_jit_inline
 def map_rule(xi_eta, w_ref, v0, e1, e2, a2, y, w, N):
     """
     Map a reference rule to one physical triangle (writes y, w, N).
@@ -187,7 +196,7 @@ def map_rule(xi_eta, w_ref, v0, e1, e2, a2, y, w, N):
 # Near-singular rule: Telles
 # ---------------------------------------------------------------------------
 
-@_jit
+@_jit_inline
 def bary_proj(x, v0, e1, e2):
     """
     Clamped reference coordinates (xi, eta) of the projection of x.
@@ -223,7 +232,7 @@ def _det3(a00, a01, a02, a10, a11, a12, a20, a21, a22):
             + a02 * (a10 * a21 - a11 * a20))
 
 
-@_jit
+@_jit_inline
 def telles_1d(nodes, t0, s0, u_map, du):
     """
     Telles cubic map of the Gauss nodes on [0, 1] (writes u_map, du).
@@ -253,7 +262,7 @@ def telles_1d(nodes, t0, s0, u_map, du):
             du[i] = 1.0
 
 
-@_jit
+@_jit_inline
 def telles_rule(x, v0, e1, e2, a2, nodes, wg, tmp, y, w, N):
     """
     Telles rule on one triangle for the point x (writes y, w, N).
@@ -447,8 +456,9 @@ def maue_edge_near(k, x, nx, v0, e1, e2, g_s, g_w, out):
                 r = math.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
                 if r == 0.0:            # as kernels.r_vec
                     r = 1e-16
-                G, dGr = _green(r, k)
-                proj = (d0 * txn[0] + d1 * txn[1] + d2 * txn[2]) / r
+                inv_r = 1.0 / r
+                G, dGr = _green(r, inv_r, k)
+                proj = (d0 * txn[0] + d1 * txn[1] + d2 * txn[2]) * inv_r
                 f = -dGr * proj * ws * L
                 out[a] += f * (1.0 - s)
                 out[b_] += f * s
@@ -475,17 +485,18 @@ def edge_regular_row(k, x, nx, eu_t, eu_y, eu_c, eu_wL, eu_s, E):
             d1 = x[1] - eu_y[e, p, 1]
             d2 = x[2] - eu_y[e, p, 2]
             r = math.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
-            G, dGr = _green(r, k)
+            inv_r = 1.0 / r
+            G, dGr = _green(r, inv_r, k)
             proj = tp - (eu_c[e, p, 0] * nx[0] + eu_c[e, p, 1] * nx[1]
                          + eu_c[e, p, 2] * nx[2])
-            f = -dGr * (proj * eu_wL[e, p] / r)
+            f = -dGr * (proj * eu_wL[e, p] * inv_r)
             E0 += f * (1.0 - eu_s[p])
             E1 += f * eu_s[p]
         E[e, 0] = E0
         E[e, 1] = E1
 
 
-@_jit
+@_jit_inline
 def edge_scatter(E, edge_id, edge_sign, edge_first, el, out):
     """
     Add the unique-edge results of element ``el`` to ``out`` (3,).
@@ -506,13 +517,78 @@ def edge_scatter(E, edge_id, edge_sign, edge_first, el, out):
 # ---------------------------------------------------------------------------
 
 @_jit
+def _dc_buffers(nt, n_eu):
+    """Per-row work buffers of the discontinuous row body."""
+    Qt = nt * nt
+    return (np.zeros((5, 3), dtype=np.complex128), np.empty((Qt, 3)),
+            np.empty(Qt), np.empty((Qt, 3)), np.empty((4, nt)),
+            np.zeros(3, dtype=np.complex128),
+            np.empty((n_eu, 2), dtype=np.complex128))
+
+
+@_jit
+def _dc_row(row, mask, k, do_edges, X, NX, own_of, thr,
+            centroids, v0, e1, e2, a2, n_hat, grad_N,
+            y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+            edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
+            edge_id, edge_sign, edge_first, slot, out,
+            acc, ty, tw, tN, tmp, eout, E):
+    """One collocation row of :func:`assemble_dc_rows` (writes out[:, row])."""
+    Ne = v0.shape[0]
+    mask_n = mask & M_N                 # own element: N via Telles
+    x = X[row]
+    nx = NX[row]
+    own = own_of[row]
+    if do_edges:
+        edge_regular_row(k, x, nx, eu_t, eu_y, eu_c, eu_wL, eu_s, E)
+    for e in range(Ne):
+        acc[:, :] = 0.0
+        dc0 = centroids[e, 0] - x[0]
+        dc1 = centroids[e, 1] - x[1]
+        dc2 = centroids[e, 2] - x[2]
+        near = math.sqrt(dc0 * dc0 + dc1 * dc1 + dc2 * dc2) < thr[e]
+        if e == own:
+            own_element(mask, k, x, v0[e], e1[e], e2[e], grad_N[e],
+                        pol_n, pol_w, pol_n, pol_w, acc)
+            if mask_n:
+                telles_rule(x, v0[e], e1[e], e2[e], a2[e], tel_n, tel_w,
+                            tmp, ty, tw, tN)
+                element_ops(mask_n, k, x, nx, ty, tw, tN, n_hat[e],
+                            grad_N[e], acc)
+            near = True
+        elif near:
+            telles_rule(x, v0[e], e1[e], e2[e], a2[e], tel_n, tel_w,
+                        tmp, ty, tw, tN)
+            element_ops(mask, k, x, nx, ty, tw, tN, n_hat[e],
+                        grad_N[e], acc)
+        else:
+            element_ops(mask, k, x, nx, y_reg[e], w_reg[e], N_reg,
+                        n_hat[e], grad_N[e], acc)
+        if do_edges:
+            eout[:] = 0.0
+            if near:
+                maue_edge_near(k, x, nx, v0[e], e1[e], e2[e], edg_n,
+                               edg_w, eout)
+            else:
+                edge_scatter(E, edge_id, edge_sign, edge_first, e, eout)
+            for j in range(3):
+                acc[I_NREG, j] += eout[j]
+        for i in range(5):
+            s = slot[i]
+            if s >= 0:
+                for j in range(3):
+                    out[s, row, 3 * e + j] = acc[i, j]
+
+
+@_jit
 def assemble_dc_rows(row0, row1, mask, k, edges, X, NX, own_of, thr,
                      centroids, v0, e1, e2, a2, n_hat, grad_N,
                      y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
                      edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
-                     edge_id, edge_sign, edge_first, slot, out):
+                     edge_id, edge_sign, edge_first, slot, out, done):
     """
-    Collocation rows ``row0 .. row1-1`` of the discontinuous P1 operators.
+    Collocation rows ``row0 .. row1-1`` of the discontinuous P1 operators
+    (serial driver; :func:`assemble_dc_rows_par` is the parallel one).
 
     Same element treatment as ``DiscontinuousAssembler.assemble_many``:
         - own element (``own_of[row] >= 0``): polar rule for S and NReg,
@@ -528,63 +604,41 @@ def assemble_dc_rows(row0, row1, mask, k, edges, X, NX, own_of, thr,
         slot (ndarray): (5,) int, position of each operator in ``out``
             (-1 if not requested), in the order of ``OP_ORDER``.
         out (ndarray): (n_ops, R, 3*Ne) complex128; rows are overwritten.
+        done (ndarray): (R,) uint8; set to 1 when a row is finished (read
+            by the progress bar while the kernel runs).
     """
-    Ne = v0.shape[0]
-    nt = tel_n.shape[0]
-    Qt = nt * nt
-    acc = np.zeros((5, 3), dtype=np.complex128)
-    ty = np.empty((Qt, 3))
-    tw = np.empty(Qt)
-    tN = np.empty((Qt, 3))
-    tmp = np.empty((4, nt))
-    eout = np.zeros(3, dtype=np.complex128)
     do_edges = edges and (mask & M_NREG) != 0
     n_eu = eu_t.shape[0] if do_edges else 0
-    E = np.empty((n_eu, 2), dtype=np.complex128)
-    mask_n = mask & M_N                 # own element: N via Telles
+    acc, ty, tw, tN, tmp, eout, E = _dc_buffers(tel_n.shape[0], n_eu)
     for row in range(row0, row1):
-        x = X[row]
-        nx = NX[row]
-        own = own_of[row]
-        if do_edges:
-            edge_regular_row(k, x, nx, eu_t, eu_y, eu_c, eu_wL, eu_s, E)
-        for e in range(Ne):
-            acc[:, :] = 0.0
-            dc0 = centroids[e, 0] - x[0]
-            dc1 = centroids[e, 1] - x[1]
-            dc2 = centroids[e, 2] - x[2]
-            near = math.sqrt(dc0 * dc0 + dc1 * dc1 + dc2 * dc2) < thr[e]
-            if e == own:
-                own_element(mask, k, x, v0[e], e1[e], e2[e], grad_N[e],
-                            pol_n, pol_w, pol_n, pol_w, acc)
-                if mask_n:
-                    telles_rule(x, v0[e], e1[e], e2[e], a2[e], tel_n, tel_w,
-                                tmp, ty, tw, tN)
-                    element_ops(mask_n, k, x, nx, ty, tw, tN, n_hat[e],
-                                grad_N[e], acc)
-                near = True
-            elif near:
-                telles_rule(x, v0[e], e1[e], e2[e], a2[e], tel_n, tel_w,
-                            tmp, ty, tw, tN)
-                element_ops(mask, k, x, nx, ty, tw, tN, n_hat[e],
-                            grad_N[e], acc)
-            else:
-                element_ops(mask, k, x, nx, y_reg[e], w_reg[e], N_reg,
-                            n_hat[e], grad_N[e], acc)
-            if do_edges:
-                eout[:] = 0.0
-                if near:
-                    maue_edge_near(k, x, nx, v0[e], e1[e], e2[e], edg_n,
-                                   edg_w, eout)
-                else:
-                    edge_scatter(E, edge_id, edge_sign, edge_first, e, eout)
-                for j in range(3):
-                    acc[I_NREG, j] += eout[j]
-            for i in range(5):
-                s = slot[i]
-                if s >= 0:
-                    for j in range(3):
-                        out[s, row, 3 * e + j] = acc[i, j]
+        _dc_row(row, mask, k, do_edges, X, NX, own_of, thr,
+                centroids, v0, e1, e2, a2, n_hat, grad_N,
+                y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
+                edge_id, edge_sign, edge_first, slot, out,
+                acc, ty, tw, tN, tmp, eout, E)
+        done[row] = 1
+
+
+@_jit_par
+def assemble_dc_rows_par(row0, row1, mask, k, edges, X, NX, own_of, thr,
+                     centroids, v0, e1, e2, a2, n_hat, grad_N,
+                     y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                     edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
+                     edge_id, edge_sign, edge_first, slot, out, done):
+    """Parallel driver of :func:`assemble_dc_rows` (prange over rows)."""
+    do_edges = edges and (mask & M_NREG) != 0
+    n_eu = eu_t.shape[0] if do_edges else 0
+    nt = tel_n.shape[0]
+    for row in prange(row0, row1):
+        acc, ty, tw, tN, tmp, eout, E = _dc_buffers(nt, n_eu)
+        _dc_row(row, mask, k, do_edges, X, NX, own_of, thr,
+                centroids, v0, e1, e2, a2, n_hat, grad_N,
+                y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
+                edge_id, edge_sign, edge_first, slot, out,
+                acc, ty, tw, tN, tmp, eout, E)
+        done[row] = 1
 
 
 def pack_dc(assembler) -> dict:
@@ -645,7 +699,7 @@ _DC_ARGS = ("X", "NX", "own_of", "thr", "centroids", "v0", "e1", "e2", "a2",
 
 
 def assemble_dc(assembler, ops, pack=None, row0=0, row1=None,
-                out=None) -> dict:
+                out=None, parallel=True, done=None) -> dict:
     """
     Assemble discontinuous P1 operators with the numba row kernel.
 
@@ -655,6 +709,9 @@ def assemble_dc(assembler, ops, pack=None, row0=0, row1=None,
         pack (dict | None): Result of :func:`pack_dc` (built if None).
         row0, row1 (int): Row range (default: all rows).
         out (ndarray | None): Preallocated (len(ops), R, 3*Ne) complex128.
+        parallel (bool): prange driver (default) or the serial one.
+        done (ndarray | None): (rows,) uint8 progress flags, set to 1 per
+            finished row (allocated if None).
 
     Returns:
         dict[str, ndarray]: Operator -> (R, 3*Ne) view into ``out``.
@@ -669,8 +726,193 @@ def assemble_dc(assembler, ops, pack=None, row0=0, row1=None,
     slot = np.full(5, -1, dtype=np.int64)
     for i, op in enumerate(ops):
         slot[OP_ORDER.index(op)] = i
-    assemble_dc_rows(row0, row1, ops_to_mask(ops),
+    if done is None:
+        done = np.zeros(R, dtype=np.uint8)
+    kernel = assemble_dc_rows_par if parallel else assemble_dc_rows
+    kernel(row0, row1, ops_to_mask(ops),
                      float(assembler.integrator.k),
                      bool(assembler.maue_edge_terms),
-                     *(pack[a] for a in _DC_ARGS), slot, out)
+                     *(pack[a] for a in _DC_ARGS), slot, out, done)
+    return {op: out[i] for i, op in enumerate(ops)}
+
+
+# ---------------------------------------------------------------------------
+# Continuous P1: row kernel and packed data
+# ---------------------------------------------------------------------------
+
+@_jit
+def _c_buffers(nt, Qd):
+    """Per-row work buffers of the continuous row body."""
+    Qb = max(nt * nt, Qd)
+    return (np.zeros((5, 3), dtype=np.complex128), np.empty((Qb, 3)),
+            np.empty(Qb), np.empty((Qb, 3)), np.empty((4, nt)))
+
+
+@_jit
+def _c_row(row, mask, k, X, NX, conn, thr, centroids,
+           v0, e1, e2, a2, n_hat, grad_N, y_reg, w_reg, N_reg,
+           tel_n, tel_w, duf_xi, duf_w, slot, out, acc, ty, tw, tN, tmp):
+    """One collocation row of :func:`assemble_c_rows` (writes out[:, row])."""
+    Ne = v0.shape[0]
+    Nn = out.shape[2]
+    nt = tel_n.shape[0]
+    Qt = nt * nt
+    Qd = duf_w.shape[1]
+    mask_sing = mask & ~M_KP
+    x = X[row]
+    nx = NX[row]
+    for i in range(5):
+        s = slot[i]
+        if s >= 0:
+            for c in range(Nn):
+                out[s, row, c] = 0.0
+    for e in range(Ne):
+        acc[:, :] = 0.0
+        loc = -1
+        for j in range(3):
+            if conn[e, j] == row:
+                loc = j
+        if loc >= 0:
+            if mask_sing == 0:
+                continue
+            map_rule(duf_xi[loc], duf_w[loc], v0[e], e1[e], e2[e], a2[e],
+                     ty[:Qd], tw[:Qd], tN[:Qd])
+            element_ops(mask_sing, k, x, nx, ty[:Qd], tw[:Qd], tN[:Qd],
+                        n_hat[e], grad_N[e], acc)
+        else:
+            dc0 = centroids[e, 0] - x[0]
+            dc1 = centroids[e, 1] - x[1]
+            dc2 = centroids[e, 2] - x[2]
+            if math.sqrt(dc0 * dc0 + dc1 * dc1 + dc2 * dc2) < thr[e]:
+                telles_rule(x, v0[e], e1[e], e2[e], a2[e], tel_n, tel_w,
+                            tmp, ty[:Qt], tw[:Qt], tN[:Qt])
+                element_ops(mask, k, x, nx, ty[:Qt], tw[:Qt], tN[:Qt],
+                            n_hat[e], grad_N[e], acc)
+            else:
+                element_ops(mask, k, x, nx, y_reg[e], w_reg[e], N_reg,
+                            n_hat[e], grad_N[e], acc)
+        for i in range(5):
+            s = slot[i]
+            if s >= 0:
+                for j in range(3):
+                    out[s, row, conn[e, j]] += acc[i, j]
+
+
+@_jit
+def assemble_c_rows(row0, row1, mask, k, X, NX, conn, thr, centroids,
+                    v0, e1, e2, a2, n_hat, grad_N, y_reg, w_reg, N_reg,
+                    tel_n, tel_w, duf_xi, duf_w, slot, out, done):
+    """
+    Collocation rows ``row0 .. row1-1`` of the continuous P1 operators
+    (serial driver; :func:`assemble_c_rows_par` is the parallel one).
+
+    Same element treatment as ``ContinuousAssembler.assemble_many``:
+        - singular elements (``row`` is one of their nodes): Duffy rule
+          for the local vertex of the node; Kp is skipped (zero with the
+          facet normal);
+        - near elements (centroid distance < thr[e]): Telles rule;
+        - regular elements: shared rule ``y_reg, w_reg, N_reg``.
+    Element results are added to the global columns ``conn[e, j]`` in
+    element order (as ``np.bincount`` over the flat connectivity).
+
+    Args:
+        mask (int): Operator bitmask.
+        X, NX (ndarray): Nodes and nodal normals, shape (Nn, 3).
+        conn (ndarray): Connectivity, shape (Ne, 3) int64.
+        duf_xi, duf_w (ndarray): Duffy reference rules for the three
+            singular vertices, shapes (3, Qd, 2) and (3, Qd).
+        slot (ndarray): (5,) int, position of each operator in ``out``
+            (-1 if not requested), in the order of ``OP_ORDER``.
+        out (ndarray): (n_ops, Nn, Nn) complex128; rows are overwritten.
+        done (ndarray): (Nn,) uint8; set to 1 when a row is finished.
+    """
+    acc, ty, tw, tN, tmp = _c_buffers(tel_n.shape[0], duf_w.shape[1])
+    for row in range(row0, row1):
+        _c_row(row, mask, k, X, NX, conn, thr, centroids,
+               v0, e1, e2, a2, n_hat, grad_N, y_reg, w_reg, N_reg,
+               tel_n, tel_w, duf_xi, duf_w, slot, out, acc, ty, tw, tN, tmp)
+        done[row] = 1
+
+
+@_jit_par
+def assemble_c_rows_par(row0, row1, mask, k, X, NX, conn, thr, centroids,
+                    v0, e1, e2, a2, n_hat, grad_N, y_reg, w_reg, N_reg,
+                    tel_n, tel_w, duf_xi, duf_w, slot, out, done):
+    """Parallel driver of :func:`assemble_c_rows` (prange over rows)."""
+    nt = tel_n.shape[0]
+    Qd = duf_w.shape[1]
+    for row in prange(row0, row1):
+        acc, ty, tw, tN, tmp = _c_buffers(nt, Qd)
+        _c_row(row, mask, k, X, NX, conn, thr, centroids,
+               v0, e1, e2, a2, n_hat, grad_N, y_reg, w_reg, N_reg,
+               tel_n, tel_w, duf_xi, duf_w, slot, out, acc, ty, tw, tN, tmp)
+        done[row] = 1
+
+
+def pack_c(assembler) -> dict:
+    """
+    Contiguous arrays for :func:`assemble_c_rows` from a
+    ``ContinuousAssembler``. k-independent; build once and reuse.
+    """
+    from acoustic_BEM.quadrature import gauss_legendre_1d, duffy_rule
+
+    m = assembler.mesh
+    cache = assembler.cache
+    c = np.ascontiguousarray
+    f64 = np.float64
+    tel_n, tel_w = gauss_legendre_1d(10)
+    duffy_ref = [duffy_rule(n_leg=10, sing_vert_int=loc) for loc in range(3)]
+    return dict(
+        X=c(m.mesh_nodes, f64), NX=c(m.node_n_hat, f64),
+        conn=c(m.mesh_elements, np.int64),
+        thr=c(np.broadcast_to(assembler.near_threshold * m.char_length,
+                              (m.num_elements,)), f64),
+        centroids=c(m.centroids, f64), v0=c(m.v0, f64), e1=c(m.e1, f64),
+        e2=c(m.e2, f64),
+        a2=c(np.linalg.norm(np.cross(m.e1, m.e2), axis=1), f64),
+        n_hat=c(m.n_hat, f64), grad_N=c(assembler._grad_N, f64),
+        y_reg=c(cache._y_reg, f64), w_reg=c(cache._w_reg_phys, f64),
+        N_reg=c(cache.N_reg, f64), tel_n=tel_n, tel_w=tel_w,
+        duf_xi=c(np.stack([d[0] for d in duffy_ref]), f64),
+        duf_w=c(np.stack([d[1] for d in duffy_ref]), f64))
+
+
+_C_ARGS = ("X", "NX", "conn", "thr", "centroids", "v0", "e1", "e2", "a2",
+           "n_hat", "grad_N", "y_reg", "w_reg", "N_reg", "tel_n", "tel_w",
+           "duf_xi", "duf_w")
+
+
+def assemble_c(assembler, ops, pack=None, row0=0, row1=None,
+               out=None, parallel=True, done=None) -> dict:
+    """
+    Assemble continuous P1 operators with the numba row kernel.
+
+    Args:
+        assembler: ``ContinuousAssembler`` (geometry, k, options).
+        ops (tuple[str, ...]): Operators, subset of ``OP_ORDER``.
+        pack (dict | None): Result of :func:`pack_c` (built if None).
+        row0, row1 (int): Row range (default: all rows).
+        out (ndarray | None): Preallocated (len(ops), Nn, Nn) complex128.
+        parallel (bool): prange driver (default) or the serial one.
+        done (ndarray | None): (rows,) uint8 progress flags, set to 1 per
+            finished row (allocated if None).
+
+    Returns:
+        dict[str, ndarray]: Operator -> (Nn, Nn) view into ``out``.
+    """
+    if pack is None:
+        pack = pack_c(assembler)
+    Nn = assembler.Nn
+    row1 = Nn if row1 is None else row1
+    if out is None:
+        out = np.zeros((len(ops), Nn, Nn), dtype=np.complex128)
+    slot = np.full(5, -1, dtype=np.int64)
+    for i, op in enumerate(ops):
+        slot[OP_ORDER.index(op)] = i
+    if done is None:
+        done = np.zeros(Nn, dtype=np.uint8)
+    kernel = assemble_c_rows_par if parallel else assemble_c_rows
+    kernel(row0, row1, ops_to_mask(ops),
+                    float(assembler.integrator.k),
+                    *(pack[a] for a in _C_ARGS), slot, out, done)
     return {op: out[i] for i, op in enumerate(ops)}

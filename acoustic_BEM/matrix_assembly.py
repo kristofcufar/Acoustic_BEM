@@ -1,3 +1,5 @@
+import threading
+
 import numpy as np
 from tqdm.notebook import tqdm
 
@@ -32,6 +34,95 @@ def _set_k(assembler, k: float) -> None:
     assembler.integrator.k = k
     assembler.mesh.k = k
     assembler.mesh.frequency = k * assembler.mesh.c0 / (2.0 * np.pi)
+
+
+BACKENDS = ("auto", "numba", "numpy")
+
+
+def _resolve_backend(backend: str) -> str:
+    """
+    "auto" -> "numba" if numba can be imported, else "numpy".
+
+    Raises:
+        ValueError: Unknown backend name.
+        ImportError: backend="numba" but numba is not installed.
+    """
+    if backend not in BACKENDS:
+        raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
+    if backend == "numpy":
+        return "numpy"
+    try:
+        from acoustic_BEM import numba_backend  # noqa: F401
+    except ImportError:
+        if backend == "numba":
+            raise ImportError("backend='numba' needs numba: "
+                              "pip install acoustic-BEM[fast]") from None
+        return "numpy"
+    return "numba"
+
+
+def _assemble_numba(assembler, ops, verbose, kind) -> dict[str, np.ndarray]:
+    """
+    Run the numba row kernel of ``kind`` ("dc" or "c") for ``assembler``.
+
+    The packed arrays are built once and cached on the assembler (they do
+    not depend on k). With ``verbose`` the kernel (compiled with
+    ``nogil=True``) runs in a worker thread over all rows at once, and this
+    thread polls the per-row ``done`` flags to drive tqdm. Splitting the
+    rows into chunks instead would add a thread barrier per chunk
+    (≈ 4 ms each on a hybrid P/E-core CPU).
+    """
+    import numba
+    from acoustic_BEM import numba_backend as nb
+
+    if kind == "dc":
+        pack_fn, run = nb.pack_dc, nb.assemble_dc
+        nrows, ncols = assembler.num_collocation, assembler.num_dofs
+        desc = f"Assembling {'/'.join(ops)} (discontinuous, numba)"
+    else:
+        pack_fn, run = nb.pack_c, nb.assemble_c
+        nrows = ncols = assembler.Nn
+        desc = f"Assembling {'/'.join(ops)} (numba)"
+    if assembler._pack is None:
+        assembler._pack = pack_fn(assembler)
+    out = np.zeros((len(ops), nrows, ncols), dtype=np.complex128)
+
+    old_threads = numba.get_num_threads()
+    if assembler.n_threads is not None:
+        numba.set_num_threads(min(int(assembler.n_threads),
+                                  numba.config.NUMBA_NUM_THREADS))
+    try:
+        if verbose:
+            done = np.zeros(nrows, dtype=np.uint8)
+            n_threads = numba.get_num_threads()
+            err = []
+
+            def work():
+                # numba's thread count is thread-local: set it here too.
+                numba.set_num_threads(n_threads)
+                try:
+                    run(assembler, ops, assembler._pack, 0, nrows, out,
+                        done=done)
+                except BaseException as exc:      # re-raised below
+                    err.append(exc)
+
+            worker = threading.Thread(target=work, daemon=True)
+            with tqdm(total=nrows, desc=desc) as bar:
+                worker.start()
+                shown = 0
+                while worker.is_alive():
+                    worker.join(0.1)
+                    n = int(np.count_nonzero(done))
+                    bar.update(n - shown)
+                    shown = n
+                bar.update(nrows - shown if not err else 0)
+            if err:
+                raise err[0]
+        else:
+            run(assembler, ops, assembler._pack, 0, nrows, out)
+    finally:
+        numba.set_num_threads(old_threads)
+    return {op: out[i] for i, op in enumerate(ops)}
 
 
 class _CollocationCache:
@@ -126,7 +217,9 @@ class ContinuousAssembler:
                  mesh: ContinuousP1Mesh | Mesh,
                  integrator: ElementIntegratorCollocation,
                  quad_order: int = 3,
-                 near_threshold: float = 2.0):
+                 near_threshold: float = 2.0,
+                 backend: str = "auto",
+                 n_threads: int | None = None):
         """
         Initialize the continuous collocation assembler.
 
@@ -138,6 +231,13 @@ class ContinuousAssembler:
                 Defaults to 3.
             near_threshold (float, optional): Distance factor for near-singular
                 detection. Defaults to 2.0.
+            backend (str, optional): "auto" (default), "numba" or "numpy".
+                "auto" uses the compiled multi-core numba kernels when numba
+                is installed (extra ``acoustic-BEM[fast]``) and the NumPy
+                reference path otherwise.
+            n_threads (int | None, optional): Number of threads for the
+                numba backend. None (default) uses numba's setting (all
+                cores).
         """
         # Handle both legacy Mesh and new ContinuousP1Mesh
         if isinstance(mesh, ContinuousP1Mesh):
@@ -157,6 +257,9 @@ class ContinuousAssembler:
 
         self.cache = _CollocationCache(self.mesh, quad_order)
         self._grad_N = p1_gradients(self.mesh.v0, self.mesh.e1, self.mesh.e2)
+        self.backend = _resolve_backend(backend)
+        self.n_threads = n_threads
+        self._pack = None                # numba packed arrays (lazy)
 
     def set_k(self, k: float) -> None:
         """Set a new wavenumber (frequency sweeps). Geometry is reused."""
@@ -198,6 +301,8 @@ class ContinuousAssembler:
             dict[str, np.ndarray]: Operator -> (num_nodes, num_nodes) matrix.
         """
         ops = _check_ops(ops)
+        if self.backend == "numba":
+            return _assemble_numba(self, ops, verbose, "c")
         m = self.mesh
         Nn, Ne = self.Nn, self.Ne
         A = {op: np.zeros((Nn, Nn), dtype=np.complex128) for op in ops}
@@ -383,7 +488,9 @@ class DiscontinuousAssembler:
                  quad_order: int = 3,
                  near_threshold: float = 2.0,
                  precompute_telles: bool = True,
-                 maue_edge_terms: bool = True):
+                 maue_edge_terms: bool = True,
+                 backend: str = "auto",
+                 n_threads: int | None = None):
         """
         Initialize the discontinuous collocation assembler.
         
@@ -399,6 +506,13 @@ class DiscontinuousAssembler:
             maue_edge_terms (bool): Add the element-edge line integrals of
                 the Maue regularisation to NReg. They do not cancel between
                 elements for discontinuous fields. Default True.
+            backend (str, optional): "auto" (default), "numba" or "numpy".
+                "auto" uses the compiled multi-core numba kernels when numba
+                is installed (extra ``acoustic-BEM[fast]``) and the NumPy
+                reference path otherwise.
+            n_threads (int | None, optional): Number of threads for the
+                numba backend. None (default) uses numba's setting (all
+                cores).
         """
         self.element_mesh = mesh
         self.mesh = mesh.mesh  # Base geometric mesh
@@ -428,6 +542,9 @@ class DiscontinuousAssembler:
             self._build_edge_table()
         # Kept for the legacy helpers _get_telles_quad/_get_telles_quad_ref.
         self._telles_cache = {}
+        self.backend = _resolve_backend(backend)
+        self.n_threads = n_threads
+        self._pack = None                # numba packed arrays (lazy)
 
     def _precompute_telles_cache(self):
         """
@@ -504,6 +621,8 @@ class DiscontinuousAssembler:
             dict[str, np.ndarray]: Operator -> (num_collocation, num_dofs).
         """
         ops = _check_ops(ops)
+        if self.backend == "numba":
+            return _assemble_numba(self, ops, verbose, "dc")
         m = self.mesh
         em = self.element_mesh
         Ne = self.num_elements

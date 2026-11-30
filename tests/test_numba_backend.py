@@ -290,7 +290,7 @@ def _dc_assembler(levels, strategy, maue):
         warnings.simplefilter("ignore")      # centroid: overdetermined
         em = DiscontinuousP1Mesh(m, collocation_strategy=strategy)
     return DiscontinuousAssembler(em, ElementIntegratorCollocation(m.k),
-                                  maue_edge_terms=maue)
+                                  maue_edge_terms=maue, backend="numpy")
 
 
 @pytest.mark.parametrize("strategy,maue", [("interior_shifted", True),
@@ -334,3 +334,102 @@ def test_assemble_dc_subset_and_rows():
     part = nb.assemble_dc(asm, ("S",), row0=10, row1=25, out=out)["S"]
     assert np.all(part[:10] == 0) and np.all(part[25:] == 0)
     assert rel_err(part[10:25], ref["S"][10:25]) < 1e-12
+
+
+# ---------------------------------------------------------------------------
+# Full continuous row kernel vs ContinuousAssembler (NumPy path)
+# ---------------------------------------------------------------------------
+
+def _c_assembler(levels):
+    from acoustic_BEM import Body, Field, Mesh, ContinuousP1Mesh
+    from acoustic_BEM.matrix_assembly import ContinuousAssembler
+    from tests.test_sphere_burton_miller import icosphere
+
+    V, F = icosphere(levels)
+    m = Mesh(Body(V, F, np.ones(len(V), complex), None, frequency=300.0),
+             None, Field())
+    return ContinuousAssembler(ContinuousP1Mesh(m),
+                               ElementIntegratorCollocation(m.k),
+                               backend="numpy")
+
+
+def test_assemble_c_matches_numpy():
+    asm = _c_assembler(2)
+    ref = asm.assemble_many(nb.OP_ORDER, verbose=False)
+    got = nb.assemble_c(asm, nb.OP_ORDER)
+    for op in nb.OP_ORDER:
+        assert got[op].shape == ref[op].shape
+        assert np.all(np.isfinite(got[op])), op
+        assert rel_err(got[op], ref[op]) < 1e-12, op
+
+
+def test_assemble_c_subset_and_rows():
+    """Operator subsets (incl. Kp alone: no singular part) and a row range."""
+    asm = _c_assembler(1)
+    ref = asm.assemble_many(("S", "Kp", "NReg"), verbose=False)
+    got = nb.assemble_c(asm, ("NReg", "S"))
+    for op in ("S", "NReg"):
+        assert rel_err(got[op], ref[op]) < 1e-12
+    got = nb.assemble_c(asm, ("Kp",))
+    assert rel_err(got["Kp"], ref["Kp"]) < 1e-12
+    out = np.zeros((1, asm.Nn, asm.Nn), np.complex128)
+    part = nb.assemble_c(asm, ("S",), row0=5, row1=17, out=out)["S"]
+    assert np.all(part[:5] == 0) and np.all(part[17:] == 0)
+    assert rel_err(part[5:17], ref["S"][5:17]) < 1e-12
+
+
+# ---------------------------------------------------------------------------
+# Parallel drivers: bit-identical to the serial ones
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("kind", ["DC", "DC_nomaue", "C"])
+def test_parallel_matches_serial_bitwise(kind):
+    if kind == "C":
+        asm, fn = _c_assembler(2), nb.assemble_c
+    else:
+        asm = _dc_assembler(1, "interior_shifted", kind == "DC")
+        fn = nb.assemble_dc
+    ser = fn(asm, nb.OP_ORDER, parallel=False)
+    par = fn(asm, nb.OP_ORDER, parallel=True)
+    for op in nb.OP_ORDER:
+        assert np.array_equal(ser[op], par[op]), op
+    # partial row range: rows outside stay untouched
+    R = ser["S"].shape[0]
+    out = np.zeros((1,) + ser["S"].shape, np.complex128)
+    part = fn(asm, ("S",), row0=3, row1=R - 4, out=out, parallel=True)["S"]
+    assert np.all(part[:3] == 0) and np.all(part[R - 4:] == 0)
+    assert np.array_equal(part[3:R - 4], ser["S"][3:R - 4])
+
+
+# ---------------------------------------------------------------------------
+# Integration: backend parameter on the assemblers
+# ---------------------------------------------------------------------------
+
+def test_backend_resolution():
+    from acoustic_BEM.matrix_assembly import _resolve_backend
+    assert _resolve_backend("auto") == "numba"
+    assert _resolve_backend("numba") == "numba"
+    assert _resolve_backend("numpy") == "numpy"
+    with pytest.raises(ValueError):
+        _resolve_backend("cuda")
+
+
+@pytest.mark.parametrize("kind", ["DC", "C"])
+@pytest.mark.parametrize("verbose", [False, True])
+def test_assembler_backend_numba(kind, verbose):
+    """assemble_many with backend='numba' (chunked progress, n_threads,
+    cached pack, frequency change) matches the NumPy path."""
+    asm = _c_assembler(1) if kind == "C" else         _dc_assembler(1, "interior_shifted", True)
+    ref = asm.assemble_many(nb.OP_ORDER, verbose=False)
+    asm.backend, asm.n_threads = "numba", 2
+    got = asm.assemble_many(nb.OP_ORDER, verbose=verbose)
+    for op in nb.OP_ORDER:
+        assert rel_err(got[op], ref[op]) < 1e-12, op
+    assert asm._pack is not None
+    # k change reuses the pack
+    pack = asm._pack
+    asm.set_frequency(450.0)
+    got = asm.assemble("NReg", verbose=False)
+    assert asm._pack is pack
+    asm.backend = "numpy"
+    assert rel_err(got, asm.assemble("NReg", verbose=False)) < 1e-12

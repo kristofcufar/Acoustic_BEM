@@ -60,26 +60,28 @@ def Y(n, pts):
     return pts[:, 2] / np.linalg.norm(pts, axis=1)
 
 
-def setup(kind, levels):
+def setup(kind, levels, backend="numpy"):
     V, F = icosphere(levels)
     body = Body(V, F, Neumann_BC=np.ones(len(V), complex), Dirichlet_BC=None,
                 frequency=FREQ)
     mesh = Mesh(body, None, Field(c0=C0))
     integ = ElementIntegratorCollocation(k=mesh.k)
     if kind == "C":
-        asm = ContinuousAssembler(ContinuousP1Mesh(mesh), integ)
+        asm = ContinuousAssembler(ContinuousP1Mesh(mesh), integ,
+                                  backend=backend)
         dof_pts = mesh.mesh_nodes
     else:
         em = DiscontinuousP1Mesh(mesh)  # default shift: Gauss points
-        asm = DiscontinuousAssembler(em, integ, precompute_telles=False)
+        asm = DiscontinuousAssembler(em, integ, precompute_telles=False,
+                                     backend=backend)
         dof_pts = em.dof_coordinates
     solver = BEMSolver(asm)
     M = solver.assemble_matrices(ops=("S", "D", "Kp", "NReg"), verbose=False)
     return mesh, solver, M, dof_pts
 
 
-def rel_errors(kind, levels=2):
-    mesh, solver, M, dof_pts = setup(kind, levels)
+def rel_errors(kind, levels=2, backend="numpy"):
+    mesh, solver, M, dof_pts = setup(kind, levels, backend)
     ka = mesh.k
     errs = {}
     for n in (0, 1):
@@ -97,14 +99,27 @@ def rel_errors(kind, levels=2):
     return errs
 
 
-@pytest.fixture(scope="module")
-def dc_errors():
-    return rel_errors("DC")
+def _numba_available():
+    try:
+        import numba  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
-@pytest.fixture(scope="module")
-def c_errors():
-    return rel_errors("C")
+BACKEND_PARAMS = ["numpy",
+                  pytest.param("numba", marks=pytest.mark.skipif(
+                      not _numba_available(), reason="numba not installed"))]
+
+
+@pytest.fixture(scope="module", params=BACKEND_PARAMS)
+def dc_errors(request):
+    return rel_errors("DC", backend=request.param)
+
+
+@pytest.fixture(scope="module", params=BACKEND_PARAMS)
+def c_errors(request):
+    return rel_errors("C", backend=request.param)
 
 
 def test_jump_coefficient_exterior():
