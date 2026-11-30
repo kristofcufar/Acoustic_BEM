@@ -32,6 +32,10 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+# Compiled, multi-core assembly backend (falls back to NumPy if missing)
+fast = [
+    "numba>=0.60",
+]
 dev = [
     "sphinx",
     "twine",

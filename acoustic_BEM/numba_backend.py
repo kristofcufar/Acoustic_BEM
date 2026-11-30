@@ -1,0 +1,676 @@
+"""
+Numba building blocks for collocation BEM assembly (phase 2 backend).
+
+Every function here is a 1:1 port of a NumPy routine in ``integrators.py``,
+``quadrature.py`` or ``matrix_assembly.py``. The NumPy code stays the
+reference implementation; ``tests/test_numba_backend.py`` checks each block
+against it.
+
+numba is an optional dependency. Import this module lazily and fall back to
+the NumPy path when the import fails.
+
+Conventions:
+    - Operator bitmask: S=1, D=2, Kp=4, N=8, NReg=16 (see ``OP_BITS``).
+    - Accumulator ``acc`` has shape (5, 3) complex128: one row per operator
+      in the order of ``OP_ORDER``, one column per local P1 function.
+      Building blocks *add* to ``acc``; callers zero it.
+    - Quadrature work buffers (y, w, N, Telles tmp, edge table E) are
+      passed in by the caller. own_element and maue_edge_near still allocate
+      a few (3,)-sized arrays per call (candidate for tuning, step 7).
+"""
+import math
+
+import numpy as np
+from numba import njit
+
+OP_ORDER = ("S", "D", "Kp", "N", "NReg")
+OP_BITS = {"S": 1, "D": 2, "Kp": 4, "N": 8, "NReg": 16}
+M_S, M_D, M_KP, M_N, M_NREG = 1, 2, 4, 8, 16
+I_S, I_D, I_KP, I_N, I_NREG = 0, 1, 2, 3, 4
+
+FOUR_PI = 4.0 * math.pi
+
+# error_model="numpy": division by zero gives inf/nan as in the NumPy path
+# (no ZeroDivisionError), and numba can skip the per-division checks.
+_jit = njit(cache=True, error_model="numpy")
+
+
+def ops_to_mask(ops) -> int:
+    """Bitmask for an iterable of operator names."""
+    mask = 0
+    for op in ops:
+        mask |= OP_BITS[op]
+    return mask
+
+
+# ---------------------------------------------------------------------------
+# Kernel and per-element accumulation
+# ---------------------------------------------------------------------------
+
+@_jit
+def _green(r, k):
+    """
+    G = exp(ikr)/(4πr) and dG/dr = G (ik - 1/r).
+
+    Complex values are only multiplied by real reciprocals: numba's complex
+    division raises ZeroDivisionError even with error_model="numpy", while
+    the NumPy path returns inf/nan.
+    """
+    kr = k * r
+    G = complex(math.cos(kr), math.sin(kr)) * (1.0 / (FOUR_PI * r))
+    return G, G * complex(-1.0 / r, k)
+
+
+@_jit
+def element_ops(mask, k, x, nx, y, w, N, ny, gradN, acc):
+    """
+    All requested operators on one element; adds to ``acc`` (5, 3).
+
+    Port of ``ElementIntegratorCollocation.fused_block`` for K = 1.
+
+    Args:
+        mask (int): Operator bitmask.
+        k (float): Wavenumber.
+        x, nx (ndarray): Collocation point and its normal, shape (3,).
+        y (ndarray): Physical quadrature points, shape (Q, 3).
+        w (ndarray): Physical weights, shape (Q,).
+        N (ndarray): Shape functions at the points, shape (Q, 3).
+        ny (ndarray): Element normal, shape (3,).
+        gradN (ndarray): Surface gradients of the P1 functions, (3, 3).
+        acc (ndarray): Accumulator, shape (5, 3) complex128.
+    """
+    Q = y.shape[0]
+    nxny = nx[0] * ny[0] + nx[1] * ny[1] + nx[2] * ny[2]
+    need_G = (mask & (M_S | M_NREG)) != 0
+    GN0 = 0j
+    GN1 = 0j
+    GN2 = 0j
+    I0 = 0j
+    I1 = 0j
+    I2 = 0j
+    k2 = k * k
+    for q in range(Q):
+        d0 = x[0] - y[q, 0]
+        d1 = x[1] - y[q, 1]
+        d2 = x[2] - y[q, 2]
+        r = math.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+        if r == 0.0:
+            r = 1e-16
+        h0 = d0 / r
+        h1 = d1 / r
+        h2 = d2 / r
+        G, dGr = _green(r, k)
+        wq = w[q]
+        N0 = N[q, 0]
+        N1 = N[q, 1]
+        N2 = N[q, 2]
+        if need_G:
+            g = G * wq
+            GN0 += g * N0
+            GN1 += g * N1
+            GN2 += g * N2
+        rnx = h0 * nx[0] + h1 * nx[1] + h2 * nx[2]
+        rny = h0 * ny[0] + h1 * ny[1] + h2 * ny[2]
+        if mask & M_D:
+            f = -dGr * rny * wq
+            acc[I_D, 0] += f * N0
+            acc[I_D, 1] += f * N1
+            acc[I_D, 2] += f * N2
+        if mask & M_KP:
+            f = dGr * rnx * wq
+            acc[I_KP, 0] += f * N0
+            acc[I_KP, 1] += f * N1
+            acc[I_KP, 2] += f * N2
+        if mask & M_N:
+            d2Gr = complex(-k2 + 2.0 / (r * r), -2.0 * k / r) * G
+            f = (-d2Gr * rnx * rny - (dGr * (1.0 / r)) * (nxny - rnx * rny)) * wq
+            acc[I_N, 0] += f * N0
+            acc[I_N, 1] += f * N1
+            acc[I_N, 2] += f * N2
+        if mask & M_NREG:
+            g = -dGr * wq
+            I0 += g * h0
+            I1 += g * h1
+            I2 += g * h2
+    if mask & M_S:
+        acc[I_S, 0] += GN0
+        acc[I_S, 1] += GN1
+        acc[I_S, 2] += GN2
+    if mask & M_NREG:
+        nyI = ny[0] * I0 + ny[1] * I1 + ny[2] * I2
+        GN = (GN0, GN1, GN2)
+        for j in range(3):
+            gI = gradN[j, 0] * I0 + gradN[j, 1] * I1 + gradN[j, 2] * I2
+            nxg = gradN[j, 0] * nx[0] + gradN[j, 1] * nx[1] + gradN[j, 2] * nx[2]
+            acc[I_NREG, j] += k2 * nxny * GN[j] - nxny * gI + nxg * nyI
+
+
+# ---------------------------------------------------------------------------
+# Reference -> physical mapping
+# ---------------------------------------------------------------------------
+
+@_jit
+def triangle_area2(e1, e2):
+    """|e1 x e2| (twice the triangle area)."""
+    c0 = e1[1] * e2[2] - e1[2] * e2[1]
+    c1 = e1[2] * e2[0] - e1[0] * e2[2]
+    c2 = e1[0] * e2[1] - e1[1] * e2[0]
+    return math.sqrt(c0 * c0 + c1 * c1 + c2 * c2)
+
+
+@_jit
+def map_rule(xi_eta, w_ref, v0, e1, e2, a2, y, w, N):
+    """
+    Map a reference rule to one physical triangle (writes y, w, N).
+
+    Port of ``map_to_physical_batch_rules`` for K = 1.
+
+    Args:
+        xi_eta (ndarray): Reference points, shape (Q, 2).
+        w_ref (ndarray): Reference weights, shape (Q,).
+        v0, e1, e2 (ndarray): Triangle geometry, shape (3,).
+        a2 (float): |e1 x e2|.
+        y, w, N (ndarray): Outputs, shapes (Q, 3), (Q,), (Q, 3).
+    """
+    for q in range(xi_eta.shape[0]):
+        xi = xi_eta[q, 0]
+        eta = xi_eta[q, 1]
+        for i in range(3):
+            y[q, i] = v0[i] + xi * e1[i] + eta * e2[i]
+        w[q] = w_ref[q] * a2
+        N[q, 0] = 1.0 - xi - eta
+        N[q, 1] = xi
+        N[q, 2] = eta
+
+
+# ---------------------------------------------------------------------------
+# Near-singular rule: Telles
+# ---------------------------------------------------------------------------
+
+@_jit
+def bary_proj(x, v0, e1, e2):
+    """
+    Clamped reference coordinates (xi, eta) of the projection of x.
+
+    Port of ``barycentric_projection_batch`` for K = 1.
+    """
+    b0 = x[0] - v0[0]
+    b1 = x[1] - v0[1]
+    b2 = x[2] - v0[2]
+    g11 = e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]
+    g12 = e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]
+    g22 = e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]
+    det = g11 * g22 - g12 * g12
+    if abs(det) < 1e-14:
+        return 1.0 / 3.0, 1.0 / 3.0
+    r1 = b0 * e1[0] + b1 * e1[1] + b2 * e1[2]
+    r2 = b0 * e2[0] + b1 * e2[1] + b2 * e2[2]
+    xi = (g22 * r1 - g12 * r2) / det
+    eta = (-g12 * r1 + g11 * r2) / det
+    xi = max(xi, 0.0)
+    eta = max(eta, 0.0)
+    s = xi + eta
+    if s > 1.0:
+        xi = xi / s
+        eta = eta / s
+    return xi, eta
+
+
+@_jit
+def _det3(a00, a01, a02, a10, a11, a12, a20, a21, a22):
+    return (a00 * (a11 * a22 - a12 * a21)
+            - a01 * (a10 * a22 - a12 * a20)
+            + a02 * (a10 * a21 - a11 * a20))
+
+
+@_jit
+def telles_1d(nodes, t0, s0, u_map, du):
+    """
+    Telles cubic map of the Gauss nodes on [0, 1] (writes u_map, du).
+
+    Solves [[1, 1, 1], [s0³, s0², s0], [3s0², 2s0, 1]] (a, b, c) = (1, t0, 0)
+    with Cramer's rule. Falls back to the identity map when the cubic is
+    not monotone (any du <= 0), as ``_telles_cubic_batch`` does.
+    """
+    s2 = s0 * s0
+    s3 = s2 * s0
+    m10, m11, m12 = s3, s2, s0
+    m20, m21, m22 = 3.0 * s2, 2.0 * s0, 1.0
+    det = _det3(1.0, 1.0, 1.0, m10, m11, m12, m20, m21, m22)
+    a = _det3(1.0, 1.0, 1.0, t0, m11, m12, 0.0, m21, m22) / det
+    b = _det3(1.0, 1.0, 1.0, m10, t0, m12, m20, 0.0, m22) / det
+    c = _det3(1.0, 1.0, 1.0, m10, m11, t0, m20, m21, 0.0) / det
+    bad = False
+    for i in range(nodes.shape[0]):
+        u = nodes[i]
+        u_map[i] = a * u * u * u + b * u * u + c * u
+        du[i] = 3.0 * a * u * u + 2.0 * b * u + c
+        if du[i] <= 0.0:
+            bad = True
+    if bad:
+        for i in range(nodes.shape[0]):
+            u_map[i] = nodes[i]
+            du[i] = 1.0
+
+
+@_jit
+def telles_rule(x, v0, e1, e2, a2, nodes, wg, tmp, y, w, N):
+    """
+    Telles rule on one triangle for the point x (writes y, w, N).
+
+    Port of ``barycentric_projection_batch`` + ``telles_rule_batch`` +
+    ``map_to_physical_batch_rules`` for K = 1. Point order: i*n + j.
+
+    Args:
+        x (ndarray): Collocation point, shape (3,).
+        v0, e1, e2 (ndarray): Triangle geometry, shape (3,).
+        a2 (float): |e1 x e2|.
+        nodes, wg (ndarray): Gauss-Legendre rule on [0, 1], shape (n,).
+        tmp (ndarray): Work buffer, shape (4, n).
+        y, w, N (ndarray): Outputs, shapes (n², 3), (n²,), (n², 3).
+    """
+    n = nodes.shape[0]
+    us, vs = bary_proj(x, v0, e1, e2)
+    telles_1d(nodes, us, min(max(us, 0.1), 0.9), tmp[0], tmp[1])
+    telles_1d(nodes, vs, min(max(vs, 0.1), 0.9), tmp[2], tmp[3])
+    for i in range(n):
+        um = tmp[0, i]
+        wi = wg[i] * tmp[1, i] * um
+        for j in range(n):
+            vm = tmp[2, j]
+            q = i * n + j
+            xi = um * (1.0 - vm)
+            eta = um * vm
+            for c in range(3):
+                y[q, c] = v0[c] + xi * e1[c] + eta * e2[c]
+            w[q] = wi * wg[j] * tmp[3, j] * a2
+            N[q, 0] = 1.0 - xi - eta
+            N[q, 1] = xi
+            N[q, 2] = eta
+
+
+# ---------------------------------------------------------------------------
+# DC own element: polar rule with analytic principal value
+# ---------------------------------------------------------------------------
+
+@_jit
+def own_element(mask, k, x, v0, e1, e2, gradN, t_nodes, t_w, r_nodes, r_w,
+                acc):
+    """
+    Element that contains x in its interior (discontinuous elements).
+
+    Port of ``polar_triangle_quad`` + ``own_element_ops``. D and Kp vanish
+    on a flat element and are not touched. Adds S and NReg to ``acc``.
+    """
+    if (mask & (M_S | M_NREG)) == 0:
+        return
+    g11 = e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]
+    g12 = e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]
+    g22 = e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]
+    det = g11 * g22 - g12 * g12
+    verts = np.empty((3, 3))
+    for c in range(3):
+        verts[0, c] = v0[c]
+        verts[1, c] = v0[c] + e1[c]
+        verts[2, c] = v0[c] + e2[c]
+    GN = np.zeros(3, dtype=np.complex128)
+    V = np.zeros(3, dtype=np.complex128)
+    t = np.empty(3)
+    p = np.empty(3)
+    u = np.empty(3)
+    e = np.empty(3)
+    for a in range(3):
+        b_ = (a + 1) % 3
+        L = 0.0
+        for c in range(3):
+            t[c] = verts[b_, c] - verts[a, c]
+            L += t[c] * t[c]
+        L = math.sqrt(L)
+        proj = 0.0
+        for c in range(3):
+            t[c] /= L
+            proj += (x[c] - verts[a, c]) * t[c]
+        h = 0.0
+        for c in range(3):
+            p[c] = verts[a, c] + proj * t[c]
+            h += (p[c] - x[c]) ** 2
+        h = math.sqrt(h)
+        if h < 1e-14 * L:
+            continue
+        ta = 0.0
+        tb = 0.0
+        for c in range(3):
+            u[c] = (p[c] - x[c]) / h
+            ta += (verts[a, c] - p[c]) * t[c]
+            tb += (verts[b_, c] - p[c]) * t[c]
+        alpha_a = math.atan2(ta, h)
+        alpha_b = math.atan2(tb, h)
+        span = alpha_b - alpha_a
+        for it in range(t_nodes.shape[0]):
+            theta = alpha_a + span * t_nodes[it]
+            wt = abs(span) * t_w[it]
+            ct = math.cos(theta)
+            st = math.sin(theta)
+            for c in range(3):
+                e[c] = ct * u[c] + st * t[c]
+            R = h / ct
+            lg = wt * math.log(R) / FOUR_PI
+            for c in range(3):
+                V[c] -= lg * e[c]
+            for ir in range(r_nodes.shape[0]):
+                rho = R * r_nodes[ir]
+                wq = wt * R * r_w[ir] * rho
+                r1 = 0.0
+                r2 = 0.0
+                for c in range(3):
+                    bc = x[c] + rho * e[c] - v0[c]
+                    r1 += bc * e1[c]
+                    r2 += bc * e2[c]
+                xi = (g22 * r1 - g12 * r2) / det
+                eta = (-g12 * r1 + g11 * r2) / det
+                kr = k * rho
+                ex = complex(math.cos(kr), math.sin(kr))
+                g = ex * (wq / (FOUR_PI * rho))
+                GN[0] += g * (1.0 - xi - eta)
+                GN[1] += g * xi
+                GN[2] += g * eta
+                reg = (complex(-1.0, kr) * ex + 1.0) * (1.0 / (FOUR_PI * rho * rho))
+                for c in range(3):
+                    V[c] += reg * wq * e[c]
+    if mask & M_S:
+        for j in range(3):
+            acc[I_S, j] += GN[j]
+    if mask & M_NREG:
+        for j in range(3):
+            gV = gradN[j, 0] * V[0] + gradN[j, 1] * V[1] + gradN[j, 2] * V[2]
+            acc[I_NREG, j] += k * k * GN[j] - gV
+
+
+# ---------------------------------------------------------------------------
+# Maue edge line integrals (NReg, discontinuous elements)
+# ---------------------------------------------------------------------------
+
+@_jit
+def maue_edge_near(k, x, nx, v0, e1, e2, g_s, g_w, out):
+    """
+    Edge integrals with rules graded around the foot of the perpendicular.
+
+    Port of ``ElementIntegratorCollocation.maue_edge_terms(near=True)``.
+    Adds to ``out`` (3,) complex128.
+    """
+    verts = np.empty((3, 3))
+    for c in range(3):
+        verts[0, c] = v0[c]
+        verts[1, c] = v0[c] + e1[c]
+        verts[2, c] = v0[c] + e2[c]
+    dv = np.empty(3)
+    t = np.empty(3)
+    txn = np.empty(3)
+    bps = np.empty(5)
+    ng = g_s.shape[0]
+    for a in range(3):
+        b_ = (a + 1) % 3
+        L = 0.0
+        for c in range(3):
+            dv[c] = verts[b_, c] - verts[a, c]
+            L += dv[c] * dv[c]
+        L = math.sqrt(L)
+        for c in range(3):
+            t[c] = dv[c] / L
+        txn[0] = t[1] * nx[2] - t[2] * nx[1]
+        txn[1] = t[2] * nx[0] - t[0] * nx[2]
+        txn[2] = t[0] * nx[1] - t[1] * nx[0]
+        s_star = 0.0
+        for c in range(3):
+            s_star += (x[c] - verts[a, c]) * t[c]
+        s_star /= L
+        delta = 0.0
+        for c in range(3):
+            delta += (x[c] - (verts[a, c] + s_star * L * t[c])) ** 2
+        delta = math.sqrt(delta) / L
+        bps[0] = 0.0
+        bps[1] = s_star - delta
+        bps[2] = s_star
+        bps[3] = s_star + delta
+        bps[4] = 1.0
+        for i in range(5):
+            bps[i] = min(max(bps[i], 0.0), 1.0)
+        for m in range(4):
+            lo = bps[m]
+            ln = bps[m + 1] - lo
+            for g in range(ng):
+                s = lo + ln * g_s[g]
+                ws = ln * g_w[g]
+                d0 = x[0] - (verts[a, 0] + s * dv[0])
+                d1 = x[1] - (verts[a, 1] + s * dv[1])
+                d2 = x[2] - (verts[a, 2] + s * dv[2])
+                r = math.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+                if r == 0.0:            # as kernels.r_vec
+                    r = 1e-16
+                G, dGr = _green(r, k)
+                proj = (d0 * txn[0] + d1 * txn[1] + d2 * txn[2]) / r
+                f = -dGr * proj * ws * L
+                out[a] += f * (1.0 - s)
+                out[b_] += f * s
+
+
+@_jit
+def edge_regular_row(k, x, nx, eu_t, eu_y, eu_c, eu_wL, eu_s, E):
+    """
+    Maue edge integrals for all unique edges (writes E, shape (Eu, 2)).
+
+    Port of the first half of ``DiscontinuousAssembler._edge_regular_all``.
+    Uses d·(t x n_x) = t·(n_x x x) - (y x t)·n_x with d = x - y.
+    """
+    nxx0 = nx[1] * x[2] - nx[2] * x[1]
+    nxx1 = nx[2] * x[0] - nx[0] * x[2]
+    nxx2 = nx[0] * x[1] - nx[1] * x[0]
+    P = eu_s.shape[0]
+    for e in range(eu_t.shape[0]):
+        tp = eu_t[e, 0] * nxx0 + eu_t[e, 1] * nxx1 + eu_t[e, 2] * nxx2
+        E0 = 0j
+        E1 = 0j
+        for p in range(P):
+            d0 = x[0] - eu_y[e, p, 0]
+            d1 = x[1] - eu_y[e, p, 1]
+            d2 = x[2] - eu_y[e, p, 2]
+            r = math.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+            G, dGr = _green(r, k)
+            proj = tp - (eu_c[e, p, 0] * nx[0] + eu_c[e, p, 1] * nx[1]
+                         + eu_c[e, p, 2] * nx[2])
+            f = -dGr * (proj * eu_wL[e, p] / r)
+            E0 += f * (1.0 - eu_s[p])
+            E1 += f * eu_s[p]
+        E[e, 0] = E0
+        E[e, 1] = E1
+
+
+@_jit
+def edge_scatter(E, edge_id, edge_sign, edge_first, el, out):
+    """
+    Add the unique-edge results of element ``el`` to ``out`` (3,).
+
+    Port of the second half of ``_edge_regular_all``: edge a runs from local
+    node a to node a+1; its orientation sign and endpoint order are applied.
+    """
+    for a in range(3):
+        eid = edge_id[el, a]
+        sg = edge_sign[el, a]
+        f = edge_first[el, a]
+        out[a] += sg * E[eid, f]
+        out[(a + 1) % 3] += sg * E[eid, 1 - f]
+
+
+# ---------------------------------------------------------------------------
+# Discontinuous P1: row kernel and packed data
+# ---------------------------------------------------------------------------
+
+@_jit
+def assemble_dc_rows(row0, row1, mask, k, edges, X, NX, own_of, thr,
+                     centroids, v0, e1, e2, a2, n_hat, grad_N,
+                     y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                     edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
+                     edge_id, edge_sign, edge_first, slot, out):
+    """
+    Collocation rows ``row0 .. row1-1`` of the discontinuous P1 operators.
+
+    Same element treatment as ``DiscontinuousAssembler.assemble_many``:
+        - own element (``own_of[row] >= 0``): polar rule for S and NReg,
+          D = Kp = 0, N with the Telles rule;
+        - near elements (centroid distance < thr[e]): Telles rule;
+        - regular elements: shared rule ``y_reg, w_reg, N_reg``;
+        - NReg with ``edges``: graded edge rule on near elements (own
+          included), unique-edge table on regular elements.
+
+    Args:
+        mask (int): Operator bitmask.
+        edges (bool): Add the Maue edge terms to NReg.
+        slot (ndarray): (5,) int, position of each operator in ``out``
+            (-1 if not requested), in the order of ``OP_ORDER``.
+        out (ndarray): (n_ops, R, 3*Ne) complex128; rows are overwritten.
+    """
+    Ne = v0.shape[0]
+    nt = tel_n.shape[0]
+    Qt = nt * nt
+    acc = np.zeros((5, 3), dtype=np.complex128)
+    ty = np.empty((Qt, 3))
+    tw = np.empty(Qt)
+    tN = np.empty((Qt, 3))
+    tmp = np.empty((4, nt))
+    eout = np.zeros(3, dtype=np.complex128)
+    do_edges = edges and (mask & M_NREG) != 0
+    n_eu = eu_t.shape[0] if do_edges else 0
+    E = np.empty((n_eu, 2), dtype=np.complex128)
+    mask_n = mask & M_N                 # own element: N via Telles
+    for row in range(row0, row1):
+        x = X[row]
+        nx = NX[row]
+        own = own_of[row]
+        if do_edges:
+            edge_regular_row(k, x, nx, eu_t, eu_y, eu_c, eu_wL, eu_s, E)
+        for e in range(Ne):
+            acc[:, :] = 0.0
+            dc0 = centroids[e, 0] - x[0]
+            dc1 = centroids[e, 1] - x[1]
+            dc2 = centroids[e, 2] - x[2]
+            near = math.sqrt(dc0 * dc0 + dc1 * dc1 + dc2 * dc2) < thr[e]
+            if e == own:
+                own_element(mask, k, x, v0[e], e1[e], e2[e], grad_N[e],
+                            pol_n, pol_w, pol_n, pol_w, acc)
+                if mask_n:
+                    telles_rule(x, v0[e], e1[e], e2[e], a2[e], tel_n, tel_w,
+                                tmp, ty, tw, tN)
+                    element_ops(mask_n, k, x, nx, ty, tw, tN, n_hat[e],
+                                grad_N[e], acc)
+                near = True
+            elif near:
+                telles_rule(x, v0[e], e1[e], e2[e], a2[e], tel_n, tel_w,
+                            tmp, ty, tw, tN)
+                element_ops(mask, k, x, nx, ty, tw, tN, n_hat[e],
+                            grad_N[e], acc)
+            else:
+                element_ops(mask, k, x, nx, y_reg[e], w_reg[e], N_reg,
+                            n_hat[e], grad_N[e], acc)
+            if do_edges:
+                eout[:] = 0.0
+                if near:
+                    maue_edge_near(k, x, nx, v0[e], e1[e], e2[e], edg_n,
+                                   edg_w, eout)
+                else:
+                    edge_scatter(E, edge_id, edge_sign, edge_first, e, eout)
+                for j in range(3):
+                    acc[I_NREG, j] += eout[j]
+            for i in range(5):
+                s = slot[i]
+                if s >= 0:
+                    for j in range(3):
+                        out[s, row, 3 * e + j] = acc[i, j]
+
+
+def pack_dc(assembler) -> dict:
+    """
+    Contiguous arrays for :func:`assemble_dc_rows` from a
+    ``DiscontinuousAssembler``. k-independent; build once and reuse.
+    """
+    from acoustic_BEM.quadrature import gauss_legendre_1d
+
+    m = assembler.mesh
+    em = assembler.element_mesh
+    R = assembler.num_collocation
+    strategy = em.collocation_strategy
+    if strategy == "interior_shifted":
+        own_of = np.arange(R, dtype=np.int64) // 3
+    elif strategy == "centroid":
+        own_of = np.arange(R, dtype=np.int64)
+    else:                                   # "vertex": no own element
+        own_of = np.full(R, -1, dtype=np.int64)
+    c = np.ascontiguousarray
+    f64 = np.float64
+    tel_n, tel_w = gauss_legendre_1d(10)
+    pol_n, pol_w = gauss_legendre_1d(12)
+    edg_n, edg_w = gauss_legendre_1d(10)
+    if assembler.maue_edge_terms:
+        eu = dict(eu_t=c(assembler._eu_t, f64), eu_y=c(assembler._eu_y, f64),
+                  eu_c=c(assembler._eu_c, f64),
+                  eu_wL=c(assembler._eu_wL, f64),
+                  eu_s=c(assembler._eu_s, f64),
+                  edge_id=c(assembler._edge_id, np.int64),
+                  edge_sign=c(assembler._edge_sign, f64),
+                  edge_first=c(assembler._edge_first, np.int64))
+    else:
+        eu = dict(eu_t=np.zeros((0, 3)), eu_y=np.zeros((0, 1, 3)),
+                  eu_c=np.zeros((0, 1, 3)), eu_wL=np.zeros((0, 1)),
+                  eu_s=np.zeros(1), edge_id=np.zeros((0, 3), np.int64),
+                  edge_sign=np.zeros((0, 3)),
+                  edge_first=np.zeros((0, 3), np.int64))
+    return dict(
+        X=c(em.collocation_points, f64), NX=c(em.collocation_normals, f64),
+        own_of=own_of,
+        thr=c(np.broadcast_to(assembler.near_threshold * m.char_length,
+                              (m.num_elements,)), f64),
+        centroids=c(m.centroids, f64), v0=c(m.v0, f64), e1=c(m.e1, f64),
+        e2=c(m.e2, f64),
+        a2=c(np.linalg.norm(np.cross(m.e1, m.e2), axis=1), f64),
+        n_hat=c(m.n_hat, f64), grad_N=c(assembler._grad_N, f64),
+        y_reg=c(assembler._y_reg, f64), w_reg=c(assembler._w_reg_phys, f64),
+        N_reg=c(assembler.N_reg, f64),
+        tel_n=tel_n, tel_w=tel_w, pol_n=pol_n, pol_w=pol_w,
+        edg_n=edg_n, edg_w=edg_w, **eu)
+
+
+_DC_ARGS = ("X", "NX", "own_of", "thr", "centroids", "v0", "e1", "e2", "a2",
+            "n_hat", "grad_N", "y_reg", "w_reg", "N_reg", "tel_n", "tel_w",
+            "pol_n", "pol_w", "edg_n", "edg_w", "eu_t", "eu_y", "eu_c",
+            "eu_wL", "eu_s", "edge_id", "edge_sign", "edge_first")
+
+
+def assemble_dc(assembler, ops, pack=None, row0=0, row1=None,
+                out=None) -> dict:
+    """
+    Assemble discontinuous P1 operators with the numba row kernel.
+
+    Args:
+        assembler: ``DiscontinuousAssembler`` (geometry, k, options).
+        ops (tuple[str, ...]): Operators, subset of ``OP_ORDER``.
+        pack (dict | None): Result of :func:`pack_dc` (built if None).
+        row0, row1 (int): Row range (default: all rows).
+        out (ndarray | None): Preallocated (len(ops), R, 3*Ne) complex128.
+
+    Returns:
+        dict[str, ndarray]: Operator -> (R, 3*Ne) view into ``out``.
+    """
+    if pack is None:
+        pack = pack_dc(assembler)
+    R = assembler.num_collocation
+    row1 = R if row1 is None else row1
+    if out is None:
+        out = np.zeros((len(ops), R, assembler.num_dofs),
+                       dtype=np.complex128)
+    slot = np.full(5, -1, dtype=np.int64)
+    for i, op in enumerate(ops):
+        slot[OP_ORDER.index(op)] = i
+    assemble_dc_rows(row0, row1, ops_to_mask(ops),
+                     float(assembler.integrator.k),
+                     bool(assembler.maue_edge_terms),
+                     *(pack[a] for a in _DC_ARGS), slot, out)
+    return {op: out[i] for i, op in enumerate(ops)}
