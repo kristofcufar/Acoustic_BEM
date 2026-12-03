@@ -217,7 +217,27 @@ Original plan:
    at ka ∈ {1, 2.748, 5, 7}, and its error is ≤ 1.5 × the direct error. Add a
    convergence-rate test to `tests/test_sphere_burton_miller.py`.
 
-### WP2 — Continuous P1 Burton-Miller (medium)
+### WP2 — Continuous P1 Burton-Miller (medium) — DONE 2026-12-03
+
+Result: optional toggle `ContinuousP1Mesh(mesh, collocation="off_node")`, shift 0.4;
+the default stays `"vertex"`. The equation of each node is the mean of the equations
+at the interior points of all adjacent elements (DC row assembly, continuous DOFs,
+no Maue edge terms because they cancel). NumPy and numba paths; scripts in
+`bem_refs/wp2/` (`proto.py`, `accept.py`).
+
+- Sphere ka = 2.748, BM α = i/k, n = 0/1/2: lv4 1.09/2.11/8.81 % (vertex) →
+  0.03/0.05/0.12 % (off-node), rate ×3.7–4. Acceptance met.
+- Resonance: BM error flat (0.12/0.18/0.37 % at lv3) for ka = 3.0–3.3.
+- One point per node, as in Wu et al. (2018), was rejected: up to 8 % BM error on the
+  cube-projected sphere at ka = 0.5, against 0.5 % for the mean.
+- Weak spot: on the jittered sphere at ka = 0.5 the BM rate is only ×2.1–2.3
+  (lv3 0.65/1.11/1.35 %). See WP4 for the low-ka coupling.
+- Assembly at lv4 takes 2.9 s against 0.5 s for vertex collocation.
+- The field error at r = 2a converges O(h²) (lv4 0.2–0.3 %), so it is no fixed floor
+  here. Relevant to WP8; the DC path was not checked.
+
+Original plan:
+
 
 Options, in order of preference:
 
@@ -280,7 +300,26 @@ geometry is enough in practice (Preuss 2022) and, for P1 fields, the geometric e
 is the same order O(h²) as the interpolation error, so there is no rate gain. Use it
 only if WP3 needs it to separate the geometric error.
 
-### WP8 — DC field-evaluation floor (new, low)
+### WP8 — DC field-evaluation floor (new, low) — DONE 2026-12-03
+
+Result: there is no floor. Scripts in
+`bem_refs/wp8/` (`field.py`, `near.py`). DC BM, ka = 2.748, n = 0/1/2:
+
+- The field error at r = 2a converges O(h²): lv1 11.1/10.9/17.9 %, lv2 2.9/2.9/4.8 %,
+  lv3 0.73/0.74/1.24 %. It is the same at r = 10a.
+- Cause: geometry. The flat facets lie inside the sphere, so the mesh encloses too
+  little volume. The error stays with exact boundary data (lv3 0.85/0.73/1.30 %).
+  Scaling the mesh to the volume of the sphere gives 0.12/0.18/0.78 % at lv3.
+- Quadrature is not the cause: orders 3 and 7 agree to 0.001 % at lv3.
+
+Fixed: `evaluate_field` had no near-singular quadrature. It now uses the Telles rule on
+near elements (`near_threshold=2.0`, 0 disables it). At lv3 (element size ~0.16a),
+n = 1, the error at r = 1.05a / 1.02a / 1.01a fell from 1.9 / 13 / 38 % to
+0.74 / 0.74 / 1.2 %. Closer points are still inaccurate: 4.9 % at 1.005a, 14 % at
+1.002a. The WP5 Telles mapping fix gives 3.9 % and 12 % there.
+
+Original plan:
+
 
 After WP1 the DC lv3 field error at r = 2a is ~0.7 % for n = 0 and 1 with every
 formulation, higher than the surface error (0.13–0.27 % for BM). Marburg & Schneider

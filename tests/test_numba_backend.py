@@ -319,7 +319,7 @@ def test_assemble_dc_subset_and_rows():
 # Full continuous row kernel vs ContinuousAssembler (NumPy path)
 # ---------------------------------------------------------------------------
 
-def _c_assembler(levels):
+def _c_assembler(levels, collocation="vertex"):
     from acoustic_BEM import Body, Field, Mesh, ContinuousP1Mesh
     from acoustic_BEM.matrix_assembly import ContinuousAssembler
     from tests.test_sphere_burton_miller import icosphere
@@ -327,7 +327,7 @@ def _c_assembler(levels):
     V, F = icosphere(levels)
     m = Mesh(Body(V, F, np.ones(len(V), complex), None, frequency=300.0),
              None, Field())
-    return ContinuousAssembler(ContinuousP1Mesh(m),
+    return ContinuousAssembler(ContinuousP1Mesh(m, collocation),
                                ElementIntegratorCollocation(m.k),
                                backend="numpy")
 
@@ -340,6 +340,23 @@ def test_assemble_c_matches_numpy():
         assert got[op].shape == ref[op].shape
         assert np.all(np.isfinite(got[op])), op
         assert rel_err(got[op], ref[op]) < 1e-12, op
+
+
+def test_assemble_off_node_matches_numpy():
+    """Off-node collocation: numba vs NumPy, serial vs parallel, and the
+    integrated backend path."""
+    asm = _c_assembler(1, "off_node")
+    ref = asm.assemble_many(nb.OP_ORDER, verbose=False)
+    par = nb.assemble_off_node(asm, nb.OP_ORDER)
+    ser = nb.assemble_off_node(asm, nb.OP_ORDER, parallel=False)
+    asm.backend = "numba"
+    via_asm = asm.assemble_many(("NReg", "S"), verbose=True)
+    for op in nb.OP_ORDER:
+        assert np.all(np.isfinite(par[op])), op
+        assert rel_err(par[op], ref[op]) < 1e-12, op
+        assert np.array_equal(ser[op], par[op]), op
+    for op in ("NReg", "S"):
+        assert rel_err(via_asm[op], ref[op]) < 1e-12, op
 
 
 def test_assemble_c_subset_and_rows():

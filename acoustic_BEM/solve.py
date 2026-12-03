@@ -4,7 +4,10 @@ from acoustic_BEM.kernels import (G, dG_dn_y,
                                   dG_dr, r_vec)
 from acoustic_BEM.quadrature import (standard_triangle_quad, 
                                map_to_physical_triangle_batch,
-                               shape_functions_P1)
+                               shape_functions_P1,
+                               barycentric_projection_batch,
+                               telles_rule_batch,
+                               map_to_physical_batch_rules)
 from acoustic_BEM.matrix_assembly import ContinuousAssembler, DiscontinuousAssembler
 from acoustic_BEM.elements import ContinuousP1Mesh, DiscontinuousP1Mesh
 
@@ -45,7 +48,10 @@ class BEMSolver:
         else:
             self.element_type = "continuous_p1"
             self.is_discontinuous = False
-
+        # Collocation points inside flat elements (not at the DOF nodes)
+        self.interior_collocation = (
+            self.is_discontinuous
+            or self.element_mesh.collocation == "off_node")
 
     def assemble_matrices(self, 
                           ops: tuple[str, ...] = ("S","D","Kp","N", "NReg"),
@@ -241,7 +247,8 @@ class BEMSolver:
                        q: np.ndarray | None = None,
                        quad_order: int = 3,
                        verbose: bool = True,
-                       batch_size: int = 2000) -> np.ndarray:
+                       batch_size: int = 2000,
+                       near_threshold: float = 2.0) -> np.ndarray:
         """
         Evaluate the potential at domain points using boundary solution.
 
@@ -265,6 +272,10 @@ class BEMSolver:
             batch_size (int): Number of field points per batch. Reduce if
                 memory is tight; increase for faster evaluation on machines
                 with abundant RAM.
+            near_threshold (float): Elements whose centroid is closer to the
+                field point than ``near_threshold`` times the element size
+                are integrated with a near-singular (Telles) rule. Without
+                it the field close to the surface is wrong. 0 disables it.
 
         Returns:
             np.ndarray: Complex potential at field points, shape (M,).
@@ -298,24 +309,15 @@ class BEMSolver:
         # Pre-compute weighted DOF values at quadrature points for all elements.
         # phi_wq[e, q] = (Nq @ phi_elem)[q] * w_phys[e, q]  (complex)
         # q_wq  [e, q] = (Nq @ q_elem)  [q] * w_phys[e, q]  (complex)
-        E  = self.mesh.num_elements
-        Nq_count = len(w)
-        phi_wq = np.empty((E, Nq_count), dtype=complex)
-        q_wq   = np.empty((E, Nq_count), dtype=complex)
-        for e in range(E):
-            if self.is_discontinuous:
-                dof_idx  = self.element_mesh.get_dof_in_element(e)
-                phi_elem = phi[dof_idx]
-                q_elem   = q[dof_idx]
-            else:
-                conn     = self.mesh.mesh_elements[e]
-                phi_elem = phi[conn]
-                q_elem   = q[conn]
-            phi_wq[e] = (Nq @ phi_elem) * w_phys[e]
-            q_wq[e]   = (Nq @ q_elem)   * w_phys[e]
+        phi_el = phi[self.element_mesh.element_to_dof]      # (E, 3)
+        q_el   = q[self.element_mesh.element_to_dof]
+        phi_wq = (phi_el @ Nq.T) * w_phys
+        q_wq   = (q_el @ Nq.T) * w_phys
 
         # Normal vectors: (E, 1, 3) for broadcasting with (B, E, Q, 3)
         ny_b = self.mesh.n_hat[:, None, :]   # (E, 1, 3)
+        centroids = self.mesh.centroids
+        thr2 = (near_threshold * self.mesh.char_length) ** 2
 
         M = field_points.shape[0]
         u = np.zeros(M, dtype=complex)
@@ -336,11 +338,48 @@ class BEMSolver:
             dGr   = dG_dr(r_norm, Gvals, self.mesh.k)
             dGdnY = dG_dn_y(r_hat, dGr, ny_b[None, :, :, :])
 
+            # Near (point, element) pairs: left out here, added below
+            d2 = (np.sum(fp**2, axis=1)[:, None] + np.sum(centroids**2, axis=1)
+                  - 2.0 * fp @ centroids.T)                 # (B, E)
+            pts, els = np.nonzero(d2 < thr2)
+            Gvals[pts, els] = 0.0
+            dGdnY[pts, els] = 0.0
+
             # Sum over all elements and quadrature points in one step
             u[start:end] = (  np.einsum('beq,eq->b', dGdnY, phi_wq)
                             - np.einsum('beq,eq->b', Gvals,  q_wq))
+            for j in range(0, len(pts), 10000):
+                p, e = pts[j:j + 10000], els[j:j + 10000]
+                np.add.at(u, start + p,
+                          self._near_field(fp[p], e, phi_el[e], q_el[e]))
 
         return u
+
+    def _near_field(self, x: np.ndarray, elems: np.ndarray,
+                    phi_el: np.ndarray, q_el: np.ndarray) -> np.ndarray:
+        """
+        Field contribution of element ``elems[i]`` at point ``x[i]`` with a
+        near-singular Telles rule.
+
+        Args:
+            x (np.ndarray): Field points, shape (K, 3).
+            elems (np.ndarray): Element indices, shape (K,).
+            phi_el, q_el (np.ndarray): Nodal element values, shape (K, 3).
+
+        Returns:
+            np.ndarray: Contributions, shape (K,).
+        """
+        m = self.mesh
+        v0, e1, e2 = m.v0[elems], m.e1[elems], m.e2[elems]
+        # one point per element: shift the elements instead of the point
+        xi, eta = barycentric_projection_batch(np.zeros(3), v0 - x, e1, e2)
+        xi_eta, w = telles_rule_batch(xi, eta, n_leg=10)
+        y, w, N = map_to_physical_batch_rules(xi_eta, v0, e1, e2, w)
+        r, r_hat = r_vec(x[:, None, :], y)[1:]
+        g = G(r, m.k)
+        dg = dG_dn_y(r_hat, dG_dr(r, g, m.k), m.n_hat[elems][:, None, :])
+        return (np.einsum('kq,kq,kqj,kj->k', dg, w, N, phi_el, optimize=True)
+                - np.einsum('kq,kq,kqj,kj->k', g, w, N, q_el, optimize=True))
     
     def get_solution_at_geometric_nodes(self,
                                        solution_type: str = "potential"
@@ -412,7 +451,7 @@ class BEMSolver:
             return self._free_term(np.asarray(jump_coeff))
 
         # Use defaults
-        if self.is_discontinuous:
+        if self.interior_collocation:
             # Collocation points are interior to flat elements: c = 0.5
             return self._free_term(0.5)
         else:
@@ -429,9 +468,10 @@ class BEMSolver:
         """
         Free-term matrix c(x_i) φ(x_i) at the collocation points.
 
-        Continuous elements collocate at the DOF nodes: diag(c).
-        Discontinuous elements: diag(c) P, with P the interpolation of the
-        DOF values to the (interior) collocation points.
+        Continuous elements collocated at the DOF nodes: diag(c).
+        Discontinuous elements and off-node collocation: diag(c) P, with P
+        the interpolation of the DOF values to the interior collocation
+        points (averaged per node for off-node collocation).
 
         Args:
             coeff (float | np.ndarray): Scalar or one value per collocation
@@ -440,7 +480,7 @@ class BEMSolver:
         Returns:
             np.ndarray: Matrix of shape (num_collocation, num_dofs).
         """
-        if self.is_discontinuous:
+        if self.interior_collocation:
             if not hasattr(self, "_P_interp"):
                 self._P_interp = \
                     self.element_mesh.collocation_interpolation_matrix()

@@ -66,8 +66,9 @@ def setup(kind, levels, backend="numpy"):
                 frequency=FREQ)
     mesh = Mesh(body, None, Field(c0=C0))
     integ = ElementIntegratorCollocation(k=mesh.k)
-    if kind == "C":
-        asm = ContinuousAssembler(ContinuousP1Mesh(mesh), integ,
+    if kind in ("C", "C_off_node"):
+        colloc = "vertex" if kind == "C" else "off_node"
+        asm = ContinuousAssembler(ContinuousP1Mesh(mesh, colloc), integ,
                                   backend=backend)
         dof_pts = mesh.mesh_nodes
     else:
@@ -139,13 +140,15 @@ def test_discontinuous(dc_errors, n, method):
     assert dc_errors[(n, method)] < tol
 
 
-def test_discontinuous_bm_convergence_rate():
-    """DC Burton-Miller (alpha = i/k) converges O(h²): the error drops by
-    about 4 from level 2 to level 3 (h halves). With shift 0.5 the ratio
-    was only ~2 (ACCURACY_PLAN.md, WP1)."""
+@pytest.mark.parametrize("kind", ["DC", "C_off_node"])
+def test_bm_convergence_rate(kind):
+    """Burton-Miller (alpha = i/k) converges O(h²): the error drops by
+    about 4 from level 2 to level 3 (h halves). DC with shift 0.5 and
+    continuous elements collocated at the vertices reach only ~2
+    (ACCURACY_PLAN.md, WP1 and WP2)."""
     errs = {}
     for lv in (2, 3):
-        mesh, solver, M, dof_pts = setup("DC", lv, backend="auto")
+        mesh, solver, M, dof_pts = setup(kind, lv, backend="auto")
         ka = mesh.k
         for n in (0, 1, 2):
             pn = np.polynomial.legendre.Legendre.basis(n)(
@@ -169,3 +172,25 @@ def test_continuous(c_errors, n, method):
     # valid at the C0 vertices, so BM is less accurate than with DC elements.
     tol = {"direct": 0.08, "bm_1j": 0.25, "bm_ik": 0.12}[method]
     assert c_errors[(n, method)] < tol
+
+
+@pytest.mark.parametrize("kind", ["DC", "C_off_node"])
+def test_field_close_to_surface(kind):
+    """Near-singular quadrature in evaluate_field: at r = 1.02 (element size
+    ~0.16) the plain rule alone gives an error above 10 %."""
+    mesh, solver, M, _ = setup(kind, 3, backend="auto")
+    ka = mesh.k
+    mesh.Neumann_BC = ka * hn(1, ka, True) * Y(1, mesh.mesh_nodes)
+    solver.solve_burton_miller(M, alpha=1j / ka, verbose=False)
+    d = np.random.default_rng(0).normal(size=(100, 3))
+    pts = 1.02 * d / np.linalg.norm(d, axis=1)[:, None]
+    exact = hn(1, 1.02 * ka) * Y(1, pts)
+
+    def err(**kw):
+        u = solver.evaluate_field(pts, verbose=False, **kw)
+        return np.linalg.norm(u - exact) / np.linalg.norm(exact)
+
+    assert err() < 0.01
+    assert err(near_threshold=0) > 0.05
+    # batching does not change the result
+    assert np.isclose(err(batch_size=7), err(), rtol=1e-10)

@@ -910,3 +910,116 @@ def assemble_c(assembler, ops, pack=None, row0=0, row1=None,
                     float(assembler.integrator.k),
                     *(pack[a] for a in _C_ARGS), slot, out, done)
     return {op: out[i] for i, op in enumerate(ops)}
+
+
+# ---------------------------------------------------------------------------
+# Continuous P1 with off-node collocation: DC rows averaged per node
+# ---------------------------------------------------------------------------
+
+@_jit
+def _off_node_row(node, pts, ptr, conn, nops, mask, k, X, NX, own_of, thr,
+                  centroids, v0, e1, e2, a2, n_hat, grad_N,
+                  y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                  edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
+                  edge_id, edge_sign, edge_first, slot, out,
+                  buf, acc, ty, tw, tN, tmp, eout, E):
+    """Row ``node``: mean of the DC rows of its interior points."""
+    Ne = v0.shape[0]
+    out[:, node, :] = 0.0
+    weight = 1.0 / (ptr[node + 1] - ptr[node])
+    for i in range(ptr[node], ptr[node + 1]):
+        p = pts[i]
+        _dc_row(0, mask, k, False, X[p:p + 1], NX[p:p + 1], own_of[p:p + 1],
+                thr, centroids, v0, e1, e2, a2, n_hat, grad_N,
+                y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
+                edge_id, edge_sign, edge_first, slot, buf,
+                acc, ty, tw, tN, tmp, eout, E)
+        for s in range(nops):
+            for e in range(Ne):
+                for j in range(3):
+                    out[s, node, conn[e, j]] += weight * buf[s, 0, 3 * e + j]
+
+
+@_jit
+def assemble_off_node_rows(row0, row1, pts, ptr, conn, mask, k, X, NX, own_of,
+                           thr, centroids, v0, e1, e2, a2, n_hat, grad_N,
+                           y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                           edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
+                           edge_id, edge_sign, edge_first, slot, out, done):
+    """
+    Rows ``row0 .. row1-1`` of the continuous P1 operators with off-node
+    collocation (serial driver).
+
+    Args:
+        pts, ptr (ndarray): Interior collocation points of node i are
+            ``pts[ptr[i]:ptr[i + 1]]``.
+        conn (ndarray): Connectivity, shape (Ne, 3) int64.
+        Others: see :func:`assemble_dc_rows`; ``out`` is (n_ops, Nn, Nn).
+    """
+    nops = out.shape[0]
+    for node in range(row0, row1):
+        acc, ty, tw, tN, tmp, eout, E = _dc_buffers(tel_n.shape[0], 0)
+        buf = np.empty((nops, 1, 3 * v0.shape[0]), dtype=np.complex128)
+        _off_node_row(node, pts, ptr, conn, nops, mask, k, X, NX, own_of,
+                      thr, centroids, v0, e1, e2, a2, n_hat, grad_N,
+                      y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                      edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
+                      edge_id, edge_sign, edge_first, slot, out,
+                      buf, acc, ty, tw, tN, tmp, eout, E)
+        done[node] = 1
+
+
+@_jit_par
+def assemble_off_node_rows_par(row0, row1, pts, ptr, conn, mask, k, X, NX,
+                               own_of, thr, centroids, v0, e1, e2, a2, n_hat,
+                               grad_N, y_reg, w_reg, N_reg, tel_n, tel_w,
+                               pol_n, pol_w, edg_n, edg_w, eu_t, eu_y, eu_c,
+                               eu_wL, eu_s, edge_id, edge_sign, edge_first,
+                               slot, out, done):
+    """Parallel driver of :func:`assemble_off_node_rows`."""
+    nops = out.shape[0]
+    for node in prange(row0, row1):
+        acc, ty, tw, tN, tmp, eout, E = _dc_buffers(tel_n.shape[0], 0)
+        buf = np.empty((nops, 1, 3 * v0.shape[0]), dtype=np.complex128)
+        _off_node_row(node, pts, ptr, conn, nops, mask, k, X, NX, own_of,
+                      thr, centroids, v0, e1, e2, a2, n_hat, grad_N,
+                      y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                      edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
+                      edge_id, edge_sign, edge_first, slot, out,
+                      buf, acc, ty, tw, tN, tmp, eout, E)
+        done[node] = 1
+
+
+def pack_off_node(assembler) -> dict:
+    """:func:`pack_dc` data plus the node -> interior point lists."""
+    conn = np.ascontiguousarray(assembler.mesh.mesh_elements, np.int64)
+    flat = conn.ravel()
+    counts = np.bincount(flat, minlength=assembler.Nn)
+    return dict(pack_dc(assembler._off_node), conn=conn,
+                pts=np.argsort(flat, kind="stable").astype(np.int64),
+                ptr=np.concatenate([[0], np.cumsum(counts)]).astype(np.int64))
+
+
+def assemble_off_node(assembler, ops, pack=None, row0=0, row1=None,
+                      out=None, parallel=True, done=None) -> dict:
+    """
+    Assemble continuous P1 operators with off-node collocation. Arguments
+    and return value as in :func:`assemble_c`.
+    """
+    if pack is None:
+        pack = pack_off_node(assembler)
+    Nn = assembler.Nn
+    row1 = Nn if row1 is None else row1
+    if out is None:
+        out = np.zeros((len(ops), Nn, Nn), dtype=np.complex128)
+    slot = np.full(5, -1, dtype=np.int64)
+    for i, op in enumerate(ops):
+        slot[OP_ORDER.index(op)] = i
+    if done is None:
+        done = np.zeros(Nn, dtype=np.uint8)
+    kernel = assemble_off_node_rows_par if parallel else assemble_off_node_rows
+    kernel(row0, row1, pack["pts"], pack["ptr"], pack["conn"],
+           ops_to_mask(ops), float(assembler.integrator.k),
+           *(pack[a] for a in _DC_ARGS), slot, out, done)
+    return {op: out[i] for i, op in enumerate(ops)}

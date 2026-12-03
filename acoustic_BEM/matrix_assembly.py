@@ -79,6 +79,10 @@ def _assemble_numba(assembler, ops, verbose, kind) -> dict[str, np.ndarray]:
         pack_fn, run = nb.pack_dc, nb.assemble_dc
         nrows, ncols = assembler.num_collocation, assembler.num_dofs
         desc = f"Assembling {'/'.join(ops)} (discontinuous, numba)"
+    elif kind == "off_node":
+        pack_fn, run = nb.pack_off_node, nb.assemble_off_node
+        nrows = ncols = assembler.Nn
+        desc = f"Assembling {'/'.join(ops)} (off-node, numba)"
     else:
         pack_fn, run = nb.pack_c, nb.assemble_c
         nrows = ncols = assembler.Nn
@@ -261,6 +265,15 @@ class ContinuousAssembler:
         self.n_threads = n_threads
         self._pack = None                # numba packed arrays (lazy)
 
+        # Off-node collocation uses the discontinuous row assembly. The Maue
+        # edge terms cancel between elements for a continuous field.
+        self._off_node = None
+        if self.element_mesh.off_node_mesh is not None:
+            self._off_node = DiscontinuousAssembler(
+                self.element_mesh.off_node_mesh, integrator,
+                quad_order=quad_order, near_threshold=near_threshold,
+                maue_edge_terms=False, backend="numpy")
+
     def set_k(self, k: float) -> None:
         """Set a new wavenumber (frequency sweeps). Geometry is reused."""
         _set_k(self, k)
@@ -302,7 +315,10 @@ class ContinuousAssembler:
         """
         ops = _check_ops(ops)
         if self.backend == "numba":
-            return _assemble_numba(self, ops, verbose, "c")
+            kind = "c" if self._off_node is None else "off_node"
+            return _assemble_numba(self, ops, verbose, kind)
+        if self._off_node is not None:
+            return self._assemble_off_node(ops, verbose)
         m = self.mesh
         Nn, Ne = self.Nn, self.Ne
         A = {op: np.zeros((Nn, Nn), dtype=np.complex128) for op in ops}
@@ -369,6 +385,20 @@ class ContinuousAssembler:
                 vals = local[op].ravel()
                 A[op][node_idx] = (np.bincount(conn_flat, vals.real, Nn)
                                    + 1j * np.bincount(conn_flat, vals.imag, Nn))
+        return A
+
+    def _assemble_off_node(self, ops, verbose) -> dict[str, np.ndarray]:
+        """Off-node rows: mean over the interior points around each node."""
+        Nn = self.Nn
+        conn = self.mesh.mesh_elements.ravel()
+        weight = 1.0 / np.bincount(conn, minlength=Nn)
+        A = {op: np.zeros((Nn, Nn), dtype=np.complex128) for op in ops}
+        for row, local in self._off_node.iter_rows(ops, verbose):
+            node = conn[row]
+            for op in ops:
+                vals = local[op].ravel() * weight[node]
+                A[op][node] += (np.bincount(conn, vals.real, Nn)
+                                + 1j * np.bincount(conn, vals.imag, Nn))
         return A
 
     def call_integrator(self,
@@ -617,11 +647,22 @@ class DiscontinuousAssembler:
         ops = _check_ops(ops)
         if self.backend == "numba":
             return _assemble_numba(self, ops, verbose, "dc")
+        A = {op: np.zeros((self.num_collocation, self.num_dofs),
+                          dtype=np.complex128) for op in ops}
+        for row, local in self.iter_rows(ops, verbose):
+            for op in ops:
+                A[op][row] = local[op].ravel()
+        return A
+
+    def iter_rows(self, ops: tuple[str, ...], verbose: bool = True):
+        """
+        Yield (row, local) per collocation point (NumPy path), with
+        local[op] the element contributions, shape (Ne, 3). The arrays are
+        reused: consume them before the next iteration.
+        """
         m = self.mesh
         em = self.element_mesh
         Ne = self.num_elements
-        A = {op: np.zeros((self.num_collocation, self.num_dofs),
-                          dtype=np.complex128) for op in ops}
         thr = self.near_threshold * m.char_length
         grad_N = self._grad_N
         ops_own = tuple(op for op in ops if op in {"S", "D", "Kp", "NReg"})
@@ -675,9 +716,7 @@ class DiscontinuousAssembler:
                 if reg.size:
                     local["NReg"][reg] += self._edge_regular_all(x, n_x)[reg]
 
-            for op in ops:
-                A[op][row] = local[op].ravel()
-        return A
+            yield row, local
 
     def _telles_block(self, local, ops, x, n_x, elems):
         """Telles quadrature on a batch of near elements; adds to local."""
