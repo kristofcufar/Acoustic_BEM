@@ -71,7 +71,7 @@ def setup(kind, levels, backend="numpy"):
                                   backend=backend)
         dof_pts = mesh.mesh_nodes
     else:
-        em = DiscontinuousP1Mesh(mesh)  # default shift: Gauss points
+        em = DiscontinuousP1Mesh(mesh)  # default shift 0.4 (BM O(h²))
         asm = DiscontinuousAssembler(em, integ, precompute_telles=False,
                                      backend=backend)
         dof_pts = em.dof_coordinates
@@ -135,8 +135,31 @@ def test_jump_coefficient_exterior():
 @pytest.mark.parametrize("n", [0, 1])
 @pytest.mark.parametrize("method", ["direct", "bm_1j", "bm_ik"])
 def test_discontinuous(dc_errors, n, method):
-    tol = {"direct": 0.03, "bm_1j": 0.05, "bm_ik": 0.03}[method]
+    tol = {"direct": 0.015, "bm_1j": 0.02, "bm_ik": 0.015}[method]
     assert dc_errors[(n, method)] < tol
+
+
+def test_discontinuous_bm_convergence_rate():
+    """DC Burton-Miller (alpha = i/k) converges O(h²): the error drops by
+    about 4 from level 2 to level 3 (h halves). With shift 0.5 the ratio
+    was only ~2 (ACCURACY_PLAN.md, WP1)."""
+    errs = {}
+    for lv in (2, 3):
+        mesh, solver, M, dof_pts = setup("DC", lv, backend="auto")
+        ka = mesh.k
+        for n in (0, 1, 2):
+            pn = np.polynomial.legendre.Legendre.basis(n)(
+                dof_pts[:, 2] / np.linalg.norm(dof_pts, axis=1))
+            pn_nodes = np.polynomial.legendre.Legendre.basis(n)(
+                mesh.mesh_nodes[:, 2] / np.linalg.norm(mesh.mesh_nodes, axis=1))
+            mesh.Neumann_BC = ka * hn(n, ka, True) * pn_nodes
+            phi = solver.solve_burton_miller(M, alpha=1j / ka, verbose=False)
+            phi_ex = hn(n, ka) * pn
+            errs[(lv, n)] = (np.linalg.norm(phi - phi_ex)
+                             / np.linalg.norm(phi_ex))
+    for n in (0, 1, 2):
+        assert errs[(2, n)] / errs[(3, n)] > 3.3, (n, errs[(2, n)], errs[(3, n)])
+        assert errs[(3, n)] < 0.006, (n, errs[(3, n)])
 
 
 @pytest.mark.parametrize("n", [0, 1])

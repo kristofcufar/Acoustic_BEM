@@ -651,13 +651,7 @@ def pack_dc(assembler) -> dict:
     m = assembler.mesh
     em = assembler.element_mesh
     R = assembler.num_collocation
-    strategy = em.collocation_strategy
-    if strategy == "interior_shifted":
-        own_of = np.arange(R, dtype=np.int64) // 3
-    elif strategy == "centroid":
-        own_of = np.arange(R, dtype=np.int64)
-    else:                                   # "vertex": no own element
-        own_of = np.full(R, -1, dtype=np.int64)
+    own_of = np.arange(R, dtype=np.int64) // 3   # element containing x
     c = np.ascontiguousarray
     f64 = np.float64
     tel_n, tel_w = gauss_legendre_1d(10)

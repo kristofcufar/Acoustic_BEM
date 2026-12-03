@@ -277,8 +277,7 @@ def test_edge_regular_row_and_scatter():
 # Full discontinuous row kernel vs DiscontinuousAssembler (NumPy path)
 # ---------------------------------------------------------------------------
 
-def _dc_assembler(levels, strategy, maue):
-    import warnings
+def _dc_assembler(levels, maue):
     from acoustic_BEM import Body, Field, Mesh, DiscontinuousP1Mesh
     from acoustic_BEM.matrix_assembly import DiscontinuousAssembler
     from tests.test_sphere_burton_miller import icosphere
@@ -286,46 +285,26 @@ def _dc_assembler(levels, strategy, maue):
     V, F = icosphere(levels)
     m = Mesh(Body(V, F, np.ones(len(V), complex), None, frequency=300.0),
              None, Field())
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")      # centroid: overdetermined
-        em = DiscontinuousP1Mesh(m, collocation_strategy=strategy)
+    em = DiscontinuousP1Mesh(m)
     return DiscontinuousAssembler(em, ElementIntegratorCollocation(m.k),
                                   maue_edge_terms=maue, backend="numpy")
 
 
-@pytest.mark.parametrize("strategy,maue", [("interior_shifted", True),
-                                           ("interior_shifted", False),
-                                           ("centroid", True),
-                                           ("vertex", True)])
-def test_assemble_dc_matches_numpy(strategy, maue):
-    asm = _dc_assembler(1, strategy, maue)
-    with np.errstate(all="ignore"):
-        ref = asm.assemble_many(nb.OP_ORDER, verbose=False)
+@pytest.mark.parametrize("maue", [True, False])
+def test_assemble_dc_matches_numpy(maue):
+    asm = _dc_assembler(1, maue)
+    ref = asm.assemble_many(nb.OP_ORDER, verbose=False)
     got = nb.assemble_dc(asm, nb.OP_ORDER)
-    keep = np.ones((asm.num_collocation, asm.num_dofs), bool)
-    if strategy == "vertex":
-        # x sits exactly on element vertices. The graded Maue edge rule then
-        # takes sub-intervals of length ~1e-17 next to r ~ 1e-17, and both
-        # paths return round-off garbage (the strategy is unusable anyway,
-        # see PERFORMANCE_PLAN.md section 8). Skip NReg entries of elements
-        # that touch x.
-        m = asm.mesh
-        verts = np.stack([m.v0, m.v0 + m.e1, m.v0 + m.e2], axis=1)
-        X = asm.element_mesh.collocation_points
-        dmin = np.linalg.norm(X[:, None, None, :] - verts[None], axis=-1
-                              ).min(axis=2)                       # (R, Ne)
-        keep = np.repeat(dmin > 1e-12, 3, axis=1)
     for op in nb.OP_ORDER:
         r, g = ref[op], got[op]
         assert r.shape == g.shape
-        sel = keep if op == "NReg" else np.ones_like(keep)
-        assert np.all(np.isfinite(g[sel])), op
-        assert rel_err(g[sel], r[sel]) < 1e-12, op
+        assert np.all(np.isfinite(g)), op
+        assert rel_err(g, r) < 1e-12, op
 
 
 def test_assemble_dc_subset_and_rows():
     """Operator subset in any order, and a partial row range."""
-    asm = _dc_assembler(1, "interior_shifted", True)
+    asm = _dc_assembler(1, True)
     ref = asm.assemble_many(("S", "NReg"), verbose=False)
     got = nb.assemble_dc(asm, ("NReg", "S"))
     for op in ("S", "NReg"):
@@ -387,7 +366,7 @@ def test_parallel_matches_serial_bitwise(kind):
     if kind == "C":
         asm, fn = _c_assembler(2), nb.assemble_c
     else:
-        asm = _dc_assembler(1, "interior_shifted", kind == "DC")
+        asm = _dc_assembler(1, kind == "DC")
         fn = nb.assemble_dc
     ser = fn(asm, nb.OP_ORDER, parallel=False)
     par = fn(asm, nb.OP_ORDER, parallel=True)
@@ -419,7 +398,7 @@ def test_backend_resolution():
 def test_assembler_backend_numba(kind, verbose):
     """assemble_many with backend='numba' (chunked progress, n_threads,
     cached pack, frequency change) matches the NumPy path."""
-    asm = _c_assembler(1) if kind == "C" else         _dc_assembler(1, "interior_shifted", True)
+    asm = _c_assembler(1) if kind == "C" else _dc_assembler(1, True)
     ref = asm.assemble_many(nb.OP_ORDER, verbose=False)
     asm.backend, asm.n_threads = "numba", 2
     got = asm.assemble_many(nb.OP_ORDER, verbose=verbose)

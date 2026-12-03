@@ -34,27 +34,27 @@ class DiscontinuousP1Mesh:
     def __init__(self, 
                  base_mesh: BaseMesh,
                  collocation_strategy: str = "interior_shifted",
-                 shift_factor: float = 0.5):
+                 shift_factor: float = 0.4):
         """
         Initialize discontinuous P1 mesh.
         
         Args:
             base_mesh (Mesh): Your existing Mesh object with geometric properties
             collocation_strategy (str): Strategy for collocation point placement.
-                Options:
-                - "interior_shifted": Place collocation points inside element
-                  (recommended, default)
-                - "centroid": One collocation point at element centroid
-                  (results in overdetermined system)
-                - "vertex": Collocation at DOF vertices (can be unstable)
+                Only "interior_shifted" is supported: three collocation points
+                per element, shifted from the vertices toward the centroid.
             shift_factor (float): For "interior_shifted", how far to shift
                 collocation points toward centroid (0.0 = at vertex, 
-                1.0 = at centroid). Default 0.5 places the points at the
-                3-point Gauss rule positions (2/3, 1/6, 1/6), close to the
-                optimal (superconvergent) nodes for discontinuous elements
-                (Marburg & Schneider, J. Comput. Acoust. 11, 2003). Points
-                close to the vertices (small shift) make K' and N, and hence
-                Burton-Miller, converge only O(h).
+                1.0 = at centroid). The collocation point of vertex j has
+                barycentric coordinate 1 - 2α/3 for j and α/3 for the others.
+                Default 0.4 makes Burton-Miller converge O(h²) on the
+                sphere (ka = 0.5-7, regular and irregular meshes); with 0.5
+                (3-point Gauss positions (2/3, 1/6, 1/6), optimal for the
+                CBIE alone per Marburg & Schneider, J. Comput. Acoust. 11,
+                2003) the hypersingular rows leave an O(h) error and BM
+                converges only O(h). The optimum is sharp: 0.35 and 0.45
+                are already O(h) again. The direct CBIE is O(h²) for any
+                shift. See ACCURACY_PLAN.md, WP1.
         """
         self.mesh = base_mesh
         self.num_elements = base_mesh.num_elements
@@ -108,15 +108,11 @@ class DiscontinuousP1Mesh:
         """
         Build collocation points based on selected strategy.
         """
-        if self.collocation_strategy == "interior_shifted":
-            self._build_interior_shifted_collocation()
-        elif self.collocation_strategy == "centroid":
-            self._build_centroid_collocation()
-        elif self.collocation_strategy == "vertex":
-            self._build_vertex_collocation()
-        else:
+        if self.collocation_strategy != "interior_shifted":
             raise ValueError(f"Unknown collocation strategy: "
-                           f"{self.collocation_strategy}")
+                             f"{self.collocation_strategy!r}. Only "
+                             f"'interior_shifted' is supported.")
+        self._build_interior_shifted_collocation()
             
     def _build_interior_shifted_collocation(self):
         """
@@ -126,7 +122,8 @@ class DiscontinuousP1Mesh:
         For each vertex j of element e:
             x_coll = (1 - α) * x_vertex + α * x_centroid
         
-        where α = shift_factor (default 0.5: Gauss points (2/3, 1/6, 1/6))
+        where α = shift_factor (default 0.4; 0.5 gives the Gauss points
+        (2/3, 1/6, 1/6))
         
         This avoids singularities at geometric corners while maintaining
         a square 3M × 3M system.
@@ -153,45 +150,6 @@ class DiscontinuousP1Mesh:
         self.collocation_points = np.array(coll_points)
         self.collocation_normals = np.array(coll_normals)
         
-    def _build_centroid_collocation(self):
-        """
-        Place one collocation point at each element centroid.
-        
-        Results in M collocation points but 3M DOFs → overdetermined system.
-        Use least-squares solver for this case.
-        
-        Note: For this strategy, only stores M collocation points, not 3M.
-        """
-        self.collocation_points = self.mesh.centroids.copy()
-        self.collocation_normals = self.mesh.n_hat.copy()
-        
-        # Warning: This creates an overdetermined system
-        if self.num_elements != self.num_dofs:
-            import warnings
-            warnings.warn(
-                f"Centroid collocation creates overdetermined system: "
-                f"{self.num_elements} equations, {self.num_dofs} unknowns. "
-                f"Use least-squares solver.",
-                UserWarning
-            )
-            
-    def _build_vertex_collocation(self):
-        """
-        Place collocation points at DOF vertices.
-        
-        This is the most straightforward but can be less stable due to
-        singularities at edges/corners.
-        """
-        self.collocation_points = self.dof_coordinates.copy()
-        
-        # For normals, use element normals repeated 3 times per element
-        coll_normals = []
-        for elem_idx in range(self.num_elements):
-            elem_normal = self.mesh.n_hat[elem_idx]
-            coll_normals.extend([elem_normal] * 3)
-            
-        self.collocation_normals = np.array(coll_normals)
-        
     def collocation_owner(self) -> np.ndarray:
         """
         Element that contains each collocation point.
@@ -199,10 +157,7 @@ class DiscontinuousP1Mesh:
         Returns:
             np.ndarray: Element index per collocation point.
         """
-        n = self.get_num_collocation_points()
-        if self.collocation_strategy == "centroid":
-            return np.arange(n)
-        return np.arange(n) // 3
+        return np.arange(self.get_num_collocation_points()) // 3
 
     def collocation_interpolation_matrix(self) -> np.ndarray:
         """
@@ -247,30 +202,19 @@ class DiscontinuousP1Mesh:
         """
         return self.element_to_dof[elem_idx]
     
-    def get_collocation_point(self, 
-                             dof_idx: int | None = None,
-                             elem_idx: int | None = None) -> tuple[np.ndarray, 
-                                                                   np.ndarray]:
+    def get_collocation_point(self,
+                              dof_idx: int) -> tuple[np.ndarray, np.ndarray]:
         """
         Get collocation point and normal.
-        
+
         Args:
-            dof_idx (int | None): DOF index (for interior_shifted/vertex)
-            elem_idx (int | None): Element index (for centroid strategy)
-            
+            dof_idx (int): DOF index.
+
         Returns:
             tuple: (position, normal) both shape (3,)
         """
-        if self.collocation_strategy == "centroid":
-            if elem_idx is None:
-                raise ValueError("elem_idx required for centroid collocation")
-            return (self.collocation_points[elem_idx], 
-                   self.collocation_normals[elem_idx])
-        else:
-            if dof_idx is None:
-                raise ValueError("dof_idx required for this collocation strategy")
-            return (self.collocation_points[dof_idx], 
-                   self.collocation_normals[dof_idx])
+        return (self.collocation_points[dof_idx],
+                self.collocation_normals[dof_idx])
     
     def map_bc_from_geometric(self, geometric_bc: np.ndarray) -> np.ndarray:
         """
@@ -364,7 +308,7 @@ class DiscontinuousP1Mesh:
     
     def get_num_collocation_points(self) -> int:
         """
-        Get number of collocation points (may differ from num_dofs for centroid).
+        Get number of collocation points (equal to num_dofs).
         
         Returns:
             int: Number of collocation points

@@ -107,3 +107,6 @@ venv.bak/
 
 # VSCode
 .vscode/
+
+# Literature PDFs (copyrighted, not for redistribution)
+literature/

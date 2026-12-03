@@ -555,11 +555,7 @@ class DiscontinuousAssembler:
         """
         print("Pre-computing Telles quadrature cache...")
         
-        if self.element_mesh.collocation_strategy == "centroid":
-            # For centroid, collocation points are at element centroids
-            collocation_points = self.mesh.centroids
-        else:
-            collocation_points = self.element_mesh.collocation_points
+        collocation_points = self.element_mesh.collocation_points
             
         # Build cache
         for coll_idx in range(len(collocation_points)):
@@ -589,9 +585,7 @@ class DiscontinuousAssembler:
             verbose (bool): Show progress bar if True
 
         Returns:
-            np.ndarray: Dense matrix of shape (num_collocation, num_dofs)
-                For interior_shifted: (3M, 3M)
-                For centroid: (M, 3M) - overdetermined
+            np.ndarray: Dense matrix of shape (3M, 3M).
         """
         return self.assemble_many((operator,), verbose=verbose)[operator]
 
@@ -607,7 +601,7 @@ class DiscontinuousAssembler:
         directly (DOF = 3*element + local node).
 
         Element treatment per collocation point x:
-            - element containing x (interior_shifted, centroid): polar
+            - element containing x: polar
               quadrature with analytic principal value (S, D, Kp, NReg);
             - near elements: Telles quadrature;
             - regular elements: standard triangle quadrature;
@@ -626,7 +620,6 @@ class DiscontinuousAssembler:
         m = self.mesh
         em = self.element_mesh
         Ne = self.num_elements
-        strategy = em.collocation_strategy
         A = {op: np.zeros((self.num_collocation, self.num_dofs),
                           dtype=np.complex128) for op in ops}
         thr = self.near_threshold * m.char_length
@@ -640,37 +633,28 @@ class DiscontinuousAssembler:
                         disable=not verbose):
             x = em.collocation_points[row]
             n_x = em.collocation_normals[row]
-            if strategy == "interior_shifted":
-                own = row // 3
-            elif strategy == "centroid":
-                own = row
-            else:                      # "vertex": no special treatment
-                own = None
+            own = row // 3              # element containing x
 
             d = np.linalg.norm(m.centroids - x, axis=1)
             near_mask = d < thr
-            if own is not None:
-                near_mask[own] = True  # own element always handled as near
+            near_mask[own] = True  # own element always handled as near
             reg = np.flatnonzero(~near_mask)
             near_all = np.flatnonzero(near_mask)
             for op in ops:
                 local[op][:] = 0.0
 
             # element containing x: polar quadrature
-            if own is not None:
-                if ops_own:
-                    res = self.integrator.own_element_ops(
-                        ops_own, x, m.v0[own], m.e1[own], m.e2[own])
-                    for op in ops_own:
-                        local[op][own] += res[op][0]
-                tel = near_all[near_all != own]
-            else:
-                tel = near_all
+            if ops_own:
+                res = self.integrator.own_element_ops(
+                    ops_own, x, m.v0[own], m.e1[own], m.e2[own])
+                for op in ops_own:
+                    local[op][own] += res[op][0]
+            tel = near_all[near_all != own]
 
             # near elements: Telles (also the own element for "N")
             if tel.size:
                 self._telles_block(local, ops, x, n_x, tel)
-            if own is not None and "N" in ops:
+            if "N" in ops:
                 self._telles_block(local, ("N",), x, n_x, np.array([own]))
 
             # regular elements

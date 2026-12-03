@@ -45,14 +45,7 @@ class BEMSolver:
         else:
             self.element_type = "continuous_p1"
             self.is_discontinuous = False
-            
-        # Check for overdetermined system (centroid collocation)
-        if self.is_discontinuous:
-            self.is_overdetermined = (
-                self.element_mesh.collocation_strategy == "centroid"
-            )
-        else:
-            self.is_overdetermined = False
+
 
     def assemble_matrices(self, 
                           ops: tuple[str, ...] = ("S","D","Kp","N", "NReg"),
@@ -125,10 +118,7 @@ class BEMSolver:
             A_sys = D - C
             rhs = S @ q
             
-            if self.is_overdetermined:
-                sol, _, _, _ = np.linalg.lstsq(A_sys, rhs, rcond=None)
-            else:
-                sol = np.linalg.solve(A_sys, rhs)
+            sol = np.linalg.solve(A_sys, rhs)
                 
             self.potential_BC = sol
             self.velocity_BC = bc_values
@@ -139,10 +129,7 @@ class BEMSolver:
             A_sys = S
             rhs = (D - C) @ phi
             
-            if self.is_overdetermined:
-                sol, _, _, _ = np.linalg.lstsq(A_sys, rhs, rcond=None)
-            else:
-                sol = np.linalg.solve(A_sys, rhs)
+            sol = np.linalg.solve(A_sys, rhs)
                 
             self.velocity_BC = sol
             self.potential_BC = bc_values
@@ -229,10 +216,7 @@ class BEMSolver:
             A_sys = (D - C) + alpha * N
             rhs = (S + alpha * (Ch + Kp)) @ q
             
-            if self.is_overdetermined:
-                phi, _, _, _ = np.linalg.lstsq(A_sys, rhs, rcond=None)
-            else:
-                phi = np.linalg.solve(A_sys, rhs)
+            phi = np.linalg.solve(A_sys, rhs)
                 
             self.potential_BC = phi
             self.velocity_BC = bc_values
@@ -243,10 +227,7 @@ class BEMSolver:
             A_sys = S + alpha * (Ch + Kp)
             rhs = (D - C + alpha * N) @ phi
             
-            if self.is_overdetermined:
-                q, _, _, _ = np.linalg.lstsq(A_sys, rhs, rcond=None)
-            else:
-                q = np.linalg.solve(A_sys, rhs)
+            q = np.linalg.solve(A_sys, rhs)
                 
             self.velocity_BC = q
             self.potential_BC = bc_values
@@ -475,7 +456,6 @@ class BEMSolver:
         return np.diag(np.broadcast_to(c, (num_dofs,)))
 
     def __repr__(self) -> str:
-        overdetermined_str = " (overdetermined)" if self.is_overdetermined else ""
-        return (f"BEMSolver(element_type='{self.element_type}'{overdetermined_str}, "
+        return (f"BEMSolver(element_type='{self.element_type}', "
                 f"num_elements={self.mesh.num_elements}, "
                 f"num_dofs={self.element_mesh.num_dofs})")
