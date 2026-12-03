@@ -4,10 +4,8 @@ from acoustic_BEM.kernels import (G, dG_dn_y,
                                   dG_dr, r_vec)
 from acoustic_BEM.quadrature import (standard_triangle_quad, 
                                map_to_physical_triangle_batch,
-                               shape_functions_P1,
-                               barycentric_projection_batch,
-                               telles_rule_batch,
-                               map_to_physical_batch_rules)
+                               shape_functions_P1)
+from acoustic_BEM.analytic import green_remainder, singular_part
 from acoustic_BEM.matrix_assembly import ContinuousAssembler, DiscontinuousAssembler
 from acoustic_BEM.elements import ContinuousP1Mesh, DiscontinuousP1Mesh
 
@@ -144,7 +142,7 @@ class BEMSolver:
     def solve_burton_miller(self,
                             matrices: dict[str, np.ndarray] | None = None,
                             jump_coeff: np.ndarray | None = None,
-                            alpha: complex = 1j,
+                            alpha: complex | str = "regularized",
                             verbose: bool = True,
                             hbie_jump: float | np.ndarray = 0.5,
                             ) -> np.ndarray:
@@ -165,7 +163,8 @@ class BEMSolver:
         normal on the elements adjacent to x (zero contribution), which is
         consistent with C_h = 0.5.
 
-        A good choice for the coupling is α = i/k.
+        The default coupling is α = ik/(k² + μ) (see ``regularized_alpha``);
+        open meshes need an explicit α, e.g. i/k.
             S  : single layer (G)
             D  : double layer (∂G/∂n_y)
             K' : adjoint double layer (∂G/∂n_x)
@@ -181,7 +180,8 @@ class BEMSolver:
             jump_coeff (np.ndarray | None): Jump coefficients at collocation
                 points. If None, uses mesh's jump_coefficients or defaults 
                 to 0.5.
-            alpha (complex): Coupling parameter α. Defaults to 1j.
+            alpha (complex | str): Coupling parameter α, or "regularized"
+                (default; closed meshes only).
             verbose (bool): Show progress information.
             hbie_jump (float | np.ndarray): Jump term C_h of the HBIE.
                 Defaults to 0.5.
@@ -190,6 +190,11 @@ class BEMSolver:
             np.ndarray: Solution vector (φ for Neumann input, 
                 or q for Dirichlet input).
         """
+        if isinstance(alpha, str):
+            if alpha != "regularized":
+                raise ValueError(f"alpha must be a number or 'regularized', "
+                                 f"got {alpha!r}")
+            alpha = self.regularized_alpha()
 
         if matrices is None:
             matrices = self.assemble_matrices(ops=("S","D","Kp","NReg"), 
@@ -241,6 +246,36 @@ class BEMSolver:
 
         raise ValueError("bc_type must be 'Dirichlet' or 'Neumann'")
     
+    def regularized_alpha(self) -> complex:
+        """
+        Burton-Miller coupling α = ik / (k² + μ) (Langrenne et al., 2015).
+
+        α = i/k grows without bound as k -> 0, and the error of the
+        hypersingular equation then dominates. Here α -> 0 instead (direct
+        CBIE), and α -> i/k at high k. μ = (π/a)² with a the radius of the
+        sphere of equal volume: π/a is a lower bound for the first
+        fictitious wavenumber of any body (Faber-Krahn inequality), so α is
+        at least half of i/k where fictitious resonances can occur.
+
+        Returns:
+            complex: Coupling parameter for the current wavenumber.
+
+        Raises:
+            ValueError: The mesh is not closed or not consistently oriented.
+        """
+        m = self.mesh
+        area_vec = 0.5 * np.cross(m.e1, m.e2)
+        area = np.linalg.norm(area_vec, axis=1).sum()
+        volume = abs(np.einsum("ei,ei->", m.v0 - m.v0.mean(axis=0),
+                               area_vec)) / 3.0
+        if (np.linalg.norm(area_vec.sum(axis=0)) > 1e-6 * area
+                or volume < 1e-9 * area**1.5):
+            raise ValueError("alpha='regularized' needs a closed mesh with "
+                             "consistently oriented triangles; pass a number "
+                             "instead")
+        mu = np.pi**2 * (4.0 * np.pi / (3.0 * volume)) ** (2.0 / 3.0)
+        return 1j * m.k / (m.k**2 + mu)
+
     def evaluate_field(self,
                        field_points: np.ndarray,
                        phi: np.ndarray | None = None,
@@ -274,8 +309,8 @@ class BEMSolver:
                 with abundant RAM.
             near_threshold (float): Elements whose centroid is closer to the
                 field point than ``near_threshold`` times the element size
-                are integrated with a near-singular (Telles) rule. Without
-                it the field close to the surface is wrong. 0 disables it.
+                are integrated with closed-form singular integrals. Without
+                them the field close to the surface is wrong. 0 disables it.
 
         Returns:
             np.ndarray: Complex potential at field points, shape (M,).
@@ -351,36 +386,39 @@ class BEMSolver:
             for j in range(0, len(pts), 10000):
                 p, e = pts[j:j + 10000], els[j:j + 10000]
                 np.add.at(u, start + p,
-                          self._near_field(fp[p], e, phi_el[e], q_el[e]))
+                          self._near_field(fp[p], e, phi_el[e], q_el[e],
+                                           yq[e], phi_wq[e], q_wq[e]))
 
         return u
 
     def _near_field(self, x: np.ndarray, elems: np.ndarray,
-                    phi_el: np.ndarray, q_el: np.ndarray) -> np.ndarray:
+                    phi_el: np.ndarray, q_el: np.ndarray, y: np.ndarray,
+                    phi_wq: np.ndarray, q_wq: np.ndarray) -> np.ndarray:
         """
-        Field contribution of element ``elems[i]`` at point ``x[i]`` with a
-        near-singular Telles rule.
+        Field contribution of element ``elems[i]`` at point ``x[i]``, for
+        points close to the element (see ``analytic.py``).
 
         Args:
             x (np.ndarray): Field points, shape (K, 3).
             elems (np.ndarray): Element indices, shape (K,).
             phi_el, q_el (np.ndarray): Nodal element values, shape (K, 3).
+            y (np.ndarray): Standard-rule points, shape (K, Q, 3).
+            phi_wq, q_wq (np.ndarray): Weighted values there, shape (K, Q).
 
         Returns:
             np.ndarray: Contributions, shape (K,).
         """
         m = self.mesh
-        v0, e1, e2 = m.v0[elems], m.e1[elems], m.e2[elems]
-        # one point per element: shift the elements instead of the point
-        xi, eta = barycentric_projection_batch(np.zeros(3), v0 - x, e1, e2)
-        xi_eta, w = telles_rule_batch(xi, eta, n_leg=10)
-        y, w, N = map_to_physical_batch_rules(xi_eta, v0, e1, e2, w)
+        n_y = m.n_hat[elems]
+        S, D, _, _ = singular_part(x, np.zeros(3), m.v0[elems], m.e1[elems],
+                                   m.e2[elems], n_y,
+                                   self.assembler._grad_N[elems], m.k)
         r, r_hat = r_vec(x[:, None, :], y)[1:]
-        g = G(r, m.k)
-        dg = dG_dn_y(r_hat, dG_dr(r, g, m.k), m.n_hat[elems][:, None, :])
-        return (np.einsum('kq,kq,kqj,kj->k', dg, w, N, phi_el, optimize=True)
-                - np.einsum('kq,kq,kqj,kj->k', g, w, N, q_el, optimize=True))
-    
+        g, dg = green_remainder(r, m.k)
+        return (np.sum(D * phi_el - S * q_el, axis=1)
+                + np.sum(dG_dn_y(r_hat, dg, n_y[:, None, :]) * phi_wq
+                         - g * q_wq, axis=1))
+
     def get_solution_at_geometric_nodes(self,
                                        solution_type: str = "potential"
                                        ) -> np.ndarray:

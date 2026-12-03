@@ -432,14 +432,14 @@ def permute_to_vertex(xi_eta: np.ndarray,
     elif sing_vert_int == 1:
         xi = xi_eta[:, 0]
         eta = xi_eta[:, 1]
-        xi_perm = eta
-        eta_perm = 1.0 - xi - eta
+        xi_perm = 1.0 - xi - eta
+        eta_perm = xi
         return np.column_stack([xi_perm, eta_perm])
     elif sing_vert_int == 2:
         xi = xi_eta[:, 0]
         eta = xi_eta[:, 1]
-        xi_perm = 1.0 - xi - eta
-        eta_perm = xi
+        xi_perm = eta
+        eta_perm = 1.0 - xi - eta
         return np.column_stack([xi_perm, eta_perm])
     else:
         raise ValueError("sing_vert_int must be 0, 1, or 2.")

@@ -129,6 +129,29 @@ def _assemble_numba(assembler, ops, verbose, kind) -> dict[str, np.ndarray]:
     return {op: out[i] for i, op in enumerate(ops)}
 
 
+def _near_elements(integrator, m, grad_N, local, ops, x, n_x, near,
+                   y_reg, w_reg, N_reg, own=-1) -> None:
+    """
+    Add the near elements of one row to ``local``: closed-form rule for S, D,
+    Kp and NReg, Telles rule for "N". ``own`` is the element containing x.
+    """
+    geo = (m.v0[near], m.e1[near], m.e2[near])
+    ops_cf = tuple(op for op in ops if op != "N")
+    if ops_cf:
+        res = integrator.near_block(ops_cf, x, n_x, y_reg[near], w_reg[near],
+                                    N_reg, *geo, m.n_hat[near], grad_N[near],
+                                    in_plane=near == own)
+        for op in ops_cf:
+            local[op][near] += res[op]
+    if "N" in ops:
+        xs, es = barycentric_projection_batch(x, *geo)
+        xi_eta, w = telles_rule_batch(xs, es, n_leg=10)
+        y, wp, Nq = map_to_physical_batch_rules(xi_eta, *geo, w)
+        res = integrator.fused_block(("N",), x, n_x, y, wp, Nq,
+                                     m.n_hat[near], grad_N[near])
+        local["N"][near] += res["N"]
+
+
 class _CollocationCache:
     """
     Geometry + quadrature cache for Collocation. Useful for k-sweeping.
@@ -220,7 +243,7 @@ class ContinuousAssembler:
     def __init__(self,
                  mesh: ContinuousP1Mesh | Mesh,
                  integrator: ElementIntegratorCollocation,
-                 quad_order: int = 3,
+                 quad_order: int = 7,
                  near_threshold: float = 2.0,
                  backend: str = "auto",
                  n_threads: int | None = None):
@@ -231,8 +254,8 @@ class ContinuousAssembler:
             mesh (ContinuousP1Mesh | Mesh): Geometry and discretization data.
                 Can accept either the new wrapper or legacy Mesh object.
             integrator (ElementIntegratorCollocation): Local integration engine.
-            quad_order (int, optional): Order of standard triangle quadrature.
-                Defaults to 3.
+            quad_order (int, optional): Number of points (1, 3 or 7) of the
+                standard triangle rule. Defaults to 7.
             near_threshold (float, optional): Distance factor for near-singular
                 detection. Defaults to 2.0.
             backend (str, optional): "auto" (default), "numba" or "numpy".
@@ -302,8 +325,8 @@ class ContinuousAssembler:
         Assemble several operator matrices in one pass.
 
         Per collocation node, r, G and dG/dr are evaluated once for all
-        requested operators. Near-singular (Telles) and singular (Duffy)
-        rules are built for all affected elements of the row at once, and
+        requested operators. Near elements use closed-form integrals of the
+        singular part ("N": Telles rule), singular ones the Duffy rule, and
         element contributions are scattered to the nodes with bincount.
 
         Args:
@@ -361,15 +384,8 @@ class ContinuousAssembler:
                     local[op][reg] = res[op]
 
             if near.size:
-                xs, es = barycentric_projection_batch(x, m.v0[near],
-                                                      m.e1[near], m.e2[near])
-                xi_eta, w = telles_rule_batch(xs, es, n_leg=10)
-                y, wp, Nq = map_to_physical_batch_rules(
-                    xi_eta, m.v0[near], m.e1[near], m.e2[near], w)
-                res = self.integrator.fused_block(ops, x, n_x, y, wp, Nq,
-                                                  m.n_hat[near], grad_N[near])
-                for op in ops:
-                    local[op][near] += res[op]
+                _near_elements(self.integrator, m, grad_N, local, ops, x, n_x,
+                               near, y_reg, w_reg, N_reg)
 
             if sing.size and ops_sing:
                 locs = np.argmax(conn[sing] == node_idx, axis=1)
@@ -515,7 +531,7 @@ class DiscontinuousAssembler:
     def __init__(self,
                  mesh: DiscontinuousP1Mesh,
                  integrator: ElementIntegratorCollocation,
-                 quad_order: int = 3,
+                 quad_order: int = 7,
                  near_threshold: float = 2.0,
                  precompute_telles: bool = True,
                  maue_edge_terms: bool = True,
@@ -527,7 +543,8 @@ class DiscontinuousAssembler:
         Args:
             mesh (DiscontinuousP1Mesh): Discontinuous element mesh.
             integrator (ElementIntegratorCollocation): Local integration engine.
-            quad_order (int): Order of standard triangle quadrature. Default 3.
+            quad_order (int): Number of points (1, 3 or 7) of the standard
+                triangle rule. Default 7.
             near_threshold (float): Distance factor for near-singular detection.
                 Default 2.0.
             precompute_telles (bool): Deprecated, has no effect. Telles rules
@@ -626,14 +643,13 @@ class DiscontinuousAssembler:
         Assemble several operator matrices in one pass.
 
         Per collocation point, r, G and dG/dr are evaluated once for all
-        requested operators, all near-singular Telles rules of the row are
-        built in one vectorised call, and the element rows are written
-        directly (DOF = 3*element + local node).
+        requested operators, and the element rows are written directly
+        (DOF = 3*element + local node).
 
         Element treatment per collocation point x:
-            - element containing x: polar
-              quadrature with analytic principal value (S, D, Kp, NReg);
-            - near elements: Telles quadrature;
+            - near elements, including the one that contains x: closed-form
+              integrals of the singular part, standard rule for the smooth
+              remainder ("N": Telles rule);
             - regular elements: standard triangle quadrature;
             - NReg: Maue edge line integrals on all elements.
 
@@ -665,7 +681,6 @@ class DiscontinuousAssembler:
         Ne = self.num_elements
         thr = self.near_threshold * m.char_length
         grad_N = self._grad_N
-        ops_own = tuple(op for op in ops if op in {"S", "D", "Kp", "NReg"})
         local = {op: np.zeros((Ne, 3), dtype=np.complex128) for op in ops}
         edges = "NReg" in ops and self.maue_edge_terms
 
@@ -684,19 +699,9 @@ class DiscontinuousAssembler:
             for op in ops:
                 local[op][:] = 0.0
 
-            # element containing x: polar quadrature
-            if ops_own:
-                res = self.integrator.own_element_ops(
-                    ops_own, x, m.v0[own], m.e1[own], m.e2[own])
-                for op in ops_own:
-                    local[op][own] += res[op][0]
-            tel = near_all[near_all != own]
-
-            # near elements: Telles (also the own element for "N")
-            if tel.size:
-                self._telles_block(local, ops, x, n_x, tel)
-            if "N" in ops:
-                self._telles_block(local, ("N",), x, n_x, np.array([own]))
+            _near_elements(self.integrator, m, grad_N, local, ops, x, n_x,
+                           near_all, self._y_reg, self._w_reg_phys,
+                           self.N_reg, own)
 
             # regular elements
             if reg.size:
@@ -717,19 +722,6 @@ class DiscontinuousAssembler:
                     local["NReg"][reg] += self._edge_regular_all(x, n_x)[reg]
 
             yield row, local
-
-    def _telles_block(self, local, ops, x, n_x, elems):
-        """Telles quadrature on a batch of near elements; adds to local."""
-        m = self.mesh
-        xs, es = barycentric_projection_batch(x, m.v0[elems], m.e1[elems],
-                                              m.e2[elems])
-        xi_eta, w = telles_rule_batch(xs, es, n_leg=10)
-        y, wp, Nq = map_to_physical_batch_rules(xi_eta, m.v0[elems],
-                                                m.e1[elems], m.e2[elems], w)
-        res = self.integrator.fused_block(ops, x, n_x, y, wp, Nq,
-                                          m.n_hat[elems], self._grad_N[elems])
-        for op in ops:
-            local[op][elems] += res[op]
 
     def _build_edge_table(self, n_gauss: int = 6) -> None:
         """

@@ -273,7 +273,22 @@ octant). Acceptance: either q converges O(h²) at the collocation points, or the
 is shown to be geometric and the limitation is documented with the field-error
 evidence (field error is already ~1 %).
 
-### WP4 — Coupling parameter at low and high ka (low)
+### WP4 — Coupling parameter at low and high ka (low) — DONE 2026-12-03
+
+Result: `solve_burton_miller(alpha="regularized")`, α = ik/(k² + μ) with
+μ = (π/a)² and a the radius of the sphere of equal volume (closed meshes only). It is
+the default since 2026-12-03 (before: α = 1j). Script: `bem_refs/wp4/alpha.py` (ka 0.1–10, three sphere
+meshes, worst error of n = 0, 1, 2).
+
+- α = i/k exceeds 1.5 × direct only for off-node continuous P1 on irregular meshes:
+  jittered sphere lv3 2.25 % against 0.64 % direct at ka = 0.1, cube sphere 1.21 %
+  against 0.46 %. DC (lv2) is within the limit with i/k.
+- The regularized α stays within 1.5 × direct everywhere in the sweep, and the error
+  is flat across the resonances.
+- The Duhamel factor ik/max(k², 50) is about equally good on the unit sphere.
+
+Original plan:
+
 
 - Keep α = +i/k (sign confirmed, section 2.3).
 - After WP1, sweep ka ∈ [0.1, 10]. If BM error exceeds 1.5 × direct at low ka (as
@@ -282,7 +297,29 @@ evidence (field error is already ~1 %).
   factor. Acceptance: BM error ≤ 1.5 × direct for ka ∈ [0.1, 10] away from
   resonances.
 
-### WP5 — Near-singular quadrature floor (low)
+### WP5 — Near-singular quadrature floor (low) — DONE 2026-12-03
+
+Result: near elements (and the own element) use closed-form integrals of the singular
+part of G, (1/R - k²R/2)/4π, plus the standard rule for the smooth remainder
+(`acoustic_BEM/analytic.py`). The standard rule now has 7 points (`quad_order=7`, before
+3). `evaluate_field` uses the same closed form. Scripts: `bem_refs/wp5/`.
+
+- Error against a converged reference (ka = 2.748, Frobenius): DC S / D / Kp / NReg,
+  lv3: 7e-7 / 6e-6 / 4e-6 / 4e-7; lv2 similar. Before, at lv2: 5e-4 / 2e-3 / 6e-4 /
+  5e-4. Acceptance (1e-5) met for DC.
+- Assembly is faster than before: DC lv3 0.43 → 0.31 s, vertex lv4 0.44 → 0.38 s,
+  off-node lv4 2.8 → 2.4 s (the far loop was rewritten with real arithmetic).
+- Near-surface field error at lv3 is 0.75 % down to r = 1.002a (before WP5: 14 %).
+- Bug fixed: `permute_to_vertex` swapped vertices 1 and 2, so the Duffy rule clustered
+  at the wrong corner (S off by ~1 % on those elements). Vertex direct improves (lv4
+  n = 0: 0.37 → 0.27 %). Vertex BM gets slightly worse for n ≥ 1 (lv4 n = 2: 8.8 →
+  10.7 %): its NReg integrals diverge logarithmically at the vertices, so their value
+  depends on the quadrature. Use `collocation="off_node"` for BM.
+- Bug fixed: `box_mesh` produced inward normals on two of the six faces.
+- The raw operator "N" still uses the Telles rule.
+
+Original plan:
+
 
 - DC D matrix differs by ~3e-3 from a 40-point Telles reference (10-point rule, near
   elements next to the interior collocation points). Invisible today, but NumCalc

@@ -15,7 +15,7 @@ Conventions:
       in the order of ``OP_ORDER``, one column per local P1 function.
       Building blocks *add* to ``acc``; callers zero it.
     - Quadrature work buffers (y, w, N, Telles tmp, edge table E) are
-      passed in by the caller. own_element and maue_edge_near still allocate
+      passed in by the caller. maue_edge_near still allocates
       a few (3,)-sized arrays per call (candidate for tuning, step 7).
 """
 import math
@@ -70,7 +70,26 @@ def _green(r, inv_r, k):
 
 
 @_jit_inline
-def element_ops(mask, k, x, nx, y, w, N, ny, gradN, acc):
+def _green_rem(r, k):
+    """Port of ``analytic.green_remainder`` (scalar)."""
+    z = k * r
+    z2 = z * z
+    if z < 0.02:
+        h = complex(z2 * z / 24.0, 1.0 - z2 / 6.0 + z2 * z2 / 120.0)
+        dh = complex(z2 / 8.0, -z / 3.0 + z2 * z / 30.0)
+    else:
+        iz = 1.0 / z
+        cz = math.cos(z)
+        sz = math.sin(z)
+        h = complex((cz - 1.0 + 0.5 * z2) * iz, sz * iz)
+        dh = complex((-cz - z * sz + 1.0 + 0.5 * z2) * iz * iz,
+                     (z * cz - sz) * iz * iz)
+    f = k / FOUR_PI
+    return h * f, dh * (f * k)
+
+
+@_jit_inline
+def element_ops(mask, k, x, nx, y, w, N, ny, gradN, acc, rem=False):
     """
     All requested operators on one element; adds to ``acc`` (5, 3).
 
@@ -86,71 +105,99 @@ def element_ops(mask, k, x, nx, y, w, N, ny, gradN, acc):
         ny (ndarray): Element normal, shape (3,).
         gradN (ndarray): Surface gradients of the P1 functions, (3, 3).
         acc (ndarray): Accumulator, shape (5, 3) complex128.
+        rem (bool): Use only the smooth remainder of G (not for N).
     """
     Q = y.shape[0]
     nxny = nx[0] * ny[0] + nx[1] * ny[1] + nx[2] * ny[2]
-    need_G = (mask & (M_S | M_NREG)) != 0
-    GN0 = 0j
-    GN1 = 0j
-    GN2 = 0j
-    I0 = 0j
-    I1 = 0j
-    I2 = 0j
     k2 = k * k
+    nx0, nx1, nx2 = nx[0], nx[1], nx[2]
+    ny0, ny1, ny2 = ny[0], ny[1], ny[2]
+    x0, x1, x2 = x[0], x[1], x[2]
+    # real and imaginary sums in local variables: much faster than complex
+    # updates of ``acc`` in the loop. S: ∫ G N_j, D, K: ∫ ∂G/∂n N_j,
+    # I: -∫ dG/dr r_hat
+    S0r = S0i = S1r = S1i = S2r = S2i = 0.0
+    D0r = D0i = D1r = D1i = D2r = D2i = 0.0
+    K0r = K0i = K1r = K1i = K2r = K2i = 0.0
+    I0r = I0i = I1r = I1i = I2r = I2i = 0.0
     for q in range(Q):
-        d0 = x[0] - y[q, 0]
-        d1 = x[1] - y[q, 1]
-        d2 = x[2] - y[q, 2]
+        d0 = x0 - y[q, 0]
+        d1 = x1 - y[q, 1]
+        d2 = x2 - y[q, 2]
         r = math.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
         if r == 0.0:
             r = 1e-16
         inv_r = 1.0 / r
-        h0 = d0 * inv_r
-        h1 = d1 * inv_r
-        h2 = d2 * inv_r
-        G, dGr = _green(r, inv_r, k)
+        if rem:
+            G, dGr = _green_rem(r, k)
+        else:
+            G, dGr = _green(r, inv_r, k)
         wq = w[q]
         N0 = N[q, 0]
         N1 = N[q, 1]
         N2 = N[q, 2]
-        if need_G:
-            g = G * wq
-            GN0 += g * N0
-            GN1 += g * N1
-            GN2 += g * N2
-        rnx = h0 * nx[0] + h1 * nx[1] + h2 * nx[2]
-        rny = h0 * ny[0] + h1 * ny[1] + h2 * ny[2]
-        if mask & M_D:
-            f = -dGr * rny * wq
-            acc[I_D, 0] += f * N0
-            acc[I_D, 1] += f * N1
-            acc[I_D, 2] += f * N2
-        if mask & M_KP:
-            f = dGr * rnx * wq
-            acc[I_KP, 0] += f * N0
-            acc[I_KP, 1] += f * N1
-            acc[I_KP, 2] += f * N2
+        a = G.real * wq
+        b = G.imag * wq
+        S0r += a * N0
+        S0i += b * N0
+        S1r += a * N1
+        S1i += b * N1
+        S2r += a * N2
+        S2i += b * N2
+        a = dGr.real * wq * inv_r
+        b = dGr.imag * wq * inv_r
+        I0r -= a * d0
+        I0i -= b * d0
+        I1r -= a * d1
+        I1i -= b * d1
+        I2r -= a * d2
+        I2i -= b * d2
+        dny = d0 * ny0 + d1 * ny1 + d2 * ny2
+        dnx = d0 * nx0 + d1 * nx1 + d2 * nx2
+        f = a * dny
+        g = b * dny
+        D0r -= f * N0
+        D0i -= g * N0
+        D1r -= f * N1
+        D1i -= g * N1
+        D2r -= f * N2
+        D2i -= g * N2
+        f = a * dnx
+        g = b * dnx
+        K0r += f * N0
+        K0i += g * N0
+        K1r += f * N1
+        K1i += g * N1
+        K2r += f * N2
+        K2i += g * N2
         if mask & M_N:
+            rnxy = dnx * dny * inv_r * inv_r
             d2Gr = complex(-k2 + 2.0 * inv_r * inv_r, -2.0 * k * inv_r) * G
-            f = (-d2Gr * rnx * rny - (dGr * inv_r) * (nxny - rnx * rny)) * wq
-            acc[I_N, 0] += f * N0
-            acc[I_N, 1] += f * N1
-            acc[I_N, 2] += f * N2
-        if mask & M_NREG:
-            g = -dGr * wq
-            I0 += g * h0
-            I1 += g * h1
-            I2 += g * h2
+            fN = (-d2Gr * rnxy - (dGr * inv_r) * (nxny - rnxy)) * wq
+            acc[I_N, 0] += fN * N0
+            acc[I_N, 1] += fN * N1
+            acc[I_N, 2] += fN * N2
     if mask & M_S:
-        acc[I_S, 0] += GN0
-        acc[I_S, 1] += GN1
-        acc[I_S, 2] += GN2
+        acc[I_S, 0] += complex(S0r, S0i)
+        acc[I_S, 1] += complex(S1r, S1i)
+        acc[I_S, 2] += complex(S2r, S2i)
+    if mask & M_D:
+        acc[I_D, 0] += complex(D0r, D0i)
+        acc[I_D, 1] += complex(D1r, D1i)
+        acc[I_D, 2] += complex(D2r, D2i)
+    if mask & M_KP:
+        acc[I_KP, 0] += complex(K0r, K0i)
+        acc[I_KP, 1] += complex(K1r, K1i)
+        acc[I_KP, 2] += complex(K2r, K2i)
     if mask & M_NREG:
-        nyI = ny[0] * I0 + ny[1] * I1 + ny[2] * I2
-        GN = (GN0, GN1, GN2)
+        I0 = complex(I0r, I0i)
+        I1 = complex(I1r, I1i)
+        I2 = complex(I2r, I2i)
+        nyI = ny0 * I0 + ny1 * I1 + ny2 * I2
+        GN = (complex(S0r, S0i), complex(S1r, S1i), complex(S2r, S2i))
         for j in range(3):
             gI = gradN[j, 0] * I0 + gradN[j, 1] * I1 + gradN[j, 2] * I2
-            nxg = gradN[j, 0] * nx[0] + gradN[j, 1] * nx[1] + gradN[j, 2] * nx[2]
+            nxg = gradN[j, 0] * nx0 + gradN[j, 1] * nx1 + gradN[j, 2] * nx2
             acc[I_NREG, j] += k2 * nxny * GN[j] - nxny * gI + nxg * nyI
 
 
@@ -299,105 +346,144 @@ def telles_rule(x, v0, e1, e2, a2, nodes, wg, tmp, y, w, N):
 
 
 # ---------------------------------------------------------------------------
-# DC own element: polar rule with analytic principal value
+# Near elements: closed-form singular part + standard rule for the remainder
 # ---------------------------------------------------------------------------
 
 @_jit
-def own_element(mask, k, x, v0, e1, e2, gradN, t_nodes, t_w, r_nodes, r_w,
-                acc):
+def near_element(mask, k, x, nx, v0, e1, e2, ny, gradN, y, w, N, in_plane,
+                 acc):
     """
-    Element that contains x in its interior (discontinuous elements).
+    S, D, Kp and NReg on an element close to (or containing) x.
 
-    Port of ``polar_triangle_quad`` + ``own_element_ops``. D and Kp vanish
-    on a flat element and are not touched. Adds S and NReg to ``acc``.
+    Port of ``near_block`` / ``analytic.singular_part`` for K = 1 (see there
+    for the formulas). The operator N is ignored.
     """
-    if (mask & (M_S | M_NREG)) == 0:
+    mask = mask & ~M_N
+    if mask == 0:
         return
-    g11 = e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]
-    g12 = e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]
-    g22 = e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]
-    det = g11 * g22 - g12 * g12
-    verts = np.empty((3, 3))
-    for c in range(3):
-        verts[0, c] = v0[c]
-        verts[1, c] = v0[c] + e1[c]
-        verts[2, c] = v0[c] + e2[c]
-    GN = np.zeros(3, dtype=np.complex128)
-    V = np.zeros(3, dtype=np.complex128)
-    t = np.empty(3)
-    p = np.empty(3)
-    u = np.empty(3)
-    e = np.empty(3)
+    element_ops(mask, k, x, nx, y, w, N, ny, gradN, acc, True)
+
+    h = 0.0
+    if not in_plane:
+        h = (ny[0] * (x[0] - v0[0]) + ny[1] * (x[1] - v0[1])
+             + ny[2] * (x[2] - v0[2]))
+    ah = abs(h)
+    p0 = x[0] - h * ny[0]
+    p1 = x[1] - h * ny[1]
+    p2 = x[2] - h * ny[2]
+    om = 0.0
+    Km = 0.0
+    K1 = 0.0
+    # sums of m L over the edges (L = ∫ R^-1, R, R^3 dl)
+    A0 = A1 = A2 = 0.0
+    B0 = B1 = B2 = 0.0
+    C0 = C1 = C2 = 0.0
+    # K' tensors times n_x
+    T0 = T1 = T2 = 0.0
+    U0 = U1 = U2 = 0.0
     for a in range(3):
-        b_ = (a + 1) % 3
-        L = 0.0
-        for c in range(3):
-            t[c] = verts[b_, c] - verts[a, c]
-            L += t[c] * t[c]
-        L = math.sqrt(L)
-        proj = 0.0
-        for c in range(3):
-            t[c] /= L
-            proj += (x[c] - verts[a, c]) * t[c]
-        h = 0.0
-        for c in range(3):
-            p[c] = verts[a, c] + proj * t[c]
-            h += (p[c] - x[c]) ** 2
-        h = math.sqrt(h)
-        if h < 1e-14 * L:
-            continue
-        ta = 0.0
-        tb = 0.0
-        for c in range(3):
-            u[c] = (p[c] - x[c]) / h
-            ta += (verts[a, c] - p[c]) * t[c]
-            tb += (verts[b_, c] - p[c]) * t[c]
-        alpha_a = math.atan2(ta, h)
-        alpha_b = math.atan2(tb, h)
-        span = alpha_b - alpha_a
-        for it in range(t_nodes.shape[0]):
-            theta = alpha_a + span * t_nodes[it]
-            wt = abs(span) * t_w[it]
-            ct = math.cos(theta)
-            st = math.sin(theta)
-            for c in range(3):
-                e[c] = ct * u[c] + st * t[c]
-            R = h / ct
-            lg = wt * math.log(R) / FOUR_PI
-            for c in range(3):
-                V[c] -= lg * e[c]
-            for ir in range(r_nodes.shape[0]):
-                rho = R * r_nodes[ir]
-                wq = wt * R * r_w[ir] * rho
-                r1 = 0.0
-                r2 = 0.0
-                for c in range(3):
-                    bc = x[c] + rho * e[c] - v0[c]
-                    r1 += bc * e1[c]
-                    r2 += bc * e2[c]
-                xi = (g22 * r1 - g12 * r2) / det
-                eta = (-g12 * r1 + g11 * r2) / det
-                kr = k * rho
-                ex = complex(math.cos(kr), math.sin(kr))
-                g = ex * (wq / (FOUR_PI * rho))
-                GN[0] += g * (1.0 - xi - eta)
-                GN[1] += g * xi
-                GN[2] += g * eta
-                reg = (complex(-1.0, kr) * ex + 1.0) * (1.0 / (FOUR_PI * rho * rho))
-                for c in range(3):
-                    V[c] += reg * wq * e[c]
-    if mask & M_S:
-        for j in range(3):
-            acc[I_S, j] += GN[j]
-    if mask & M_NREG:
-        for j in range(3):
-            gV = gradN[j, 0] * V[0] + gradN[j, 1] * V[1] + gradN[j, 2] * V[2]
-            acc[I_NREG, j] += k * k * GN[j] - gV
+        if a == 0:
+            q0, q1, q2 = v0[0], v0[1], v0[2]
+            d0, d1, d2 = e1[0], e1[1], e1[2]
+        elif a == 1:
+            q0, q1, q2 = v0[0] + e1[0], v0[1] + e1[1], v0[2] + e1[2]
+            d0, d1, d2 = e2[0] - e1[0], e2[1] - e1[1], e2[2] - e1[2]
+        else:
+            q0, q1, q2 = v0[0] + e2[0], v0[1] + e2[1], v0[2] + e2[2]
+            d0, d1, d2 = -e2[0], -e2[1], -e2[2]
+        L = math.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+        d0 /= L
+        d1 /= L
+        d2 /= L
+        m0 = d1 * ny[2] - d2 * ny[1]
+        m1 = d2 * ny[0] - d0 * ny[2]
+        m2 = d0 * ny[1] - d1 * ny[0]
+        q0 -= p0
+        q1 -= p1
+        q2 -= p2
+        t0 = m0 * q0 + m1 * q1 + m2 * q2
+        sa = d0 * q0 + d1 * q1 + d2 * q2
+        sb = sa + L
+        R02 = t0 * t0 + h * h
+        Ra = math.sqrt(sa * sa + R02)
+        Rb = math.sqrt(sb * sb + R02)
+        if sa + sb >= 0.0:
+            Lm = math.log((Rb + sb) / (Ra + sa))
+        else:
+            Lm = math.log((Ra - sa) / (Rb - sb))
+        L1 = 0.5 * (sb * Rb - sa * Ra + R02 * Lm)
+        Ra3 = Ra * Ra * Ra
+        Rb3 = Rb * Rb * Rb
+        L3 = 0.25 * (sb * Rb3 - sa * Ra3 + 3.0 * R02 * L1)
+        om += (math.atan2(t0 * sb, R02 + ah * Rb)
+               - math.atan2(t0 * sa, R02 + ah * Ra))
+        Km += t0 * Lm
+        K1 += t0 * L1
+        A0 += m0 * Lm
+        A1 += m1 * Lm
+        A2 += m2 * Lm
+        B0 += m0 * L1
+        B1 += m1 * L1
+        B2 += m2 * L1
+        C0 += m0 * L3
+        C1 += m1 * L3
+        C2 += m2 * L3
+        if mask & M_KP:
+            mx = m0 * nx[0] + m1 * nx[1] + m2 * nx[2]
+            f = t0 * Lm * mx
+            g = (Rb - Ra) * mx
+            T0 -= m0 * f + d0 * g
+            T1 -= m1 * f + d1 * g
+            T2 -= m2 * f + d2 * g
+            f = t0 * L1 * mx
+            g = (Rb3 - Ra3) / 3.0 * mx
+            U0 += m0 * f + d0 * g
+            U1 += m1 * f + d1 * g
+            U2 += m2 * f + d2 * g
+    if h == 0.0:
+        om = 0.0
+    elif h < 0.0:
+        om = -om
+    Km -= h * om
+    K1 = (h * h * Km + K1) / 3.0
+    T0 += Km * nx[0]
+    T1 += Km * nx[1]
+    T2 += Km * nx[2]
+    U0 -= K1 * nx[0]
+    U1 -= K1 * nx[1]
+    U2 -= K1 * nx[2]
 
+    c = 0.5 * k * k
+    f = 1.0 / FOUR_PI
+    nxny = nx[0] * ny[0] + nx[1] * ny[1] + nx[2] * ny[2]
+    Ax = A0 * nx[0] + A1 * nx[1] + A2 * nx[2]
+    Bx = B0 * nx[0] + B1 * nx[1] + B2 * nx[2]
+    # I = ∫ ∇_y G (singular part)
+    I0 = f * (A0 + om * ny[0] - c * (B0 - h * Km * ny[0]))
+    I1 = f * (A1 + om * ny[1] - c * (B1 - h * Km * ny[1]))
+    I2 = f * (A2 + om * ny[2] - c * (B2 - h * Km * ny[2]))
+    nyI = ny[0] * I0 + ny[1] * I1 + ny[2] * I2
+    for j in range(3):
+        g0, g1, g2 = gradN[j, 0], gradN[j, 1], gradN[j, 2]
+        Nj = g0 * (p0 - v0[0]) + g1 * (p1 - v0[1]) + g2 * (p2 - v0[2])
+        if j == 0:
+            Nj += 1.0
+        S1 = Nj * Km + g0 * B0 + g1 * B1 + g2 * B2
+        S = f * (S1 - c * (Nj * K1 + (g0 * C0 + g1 * C1 + g2 * C2) / 3.0))
+        D3 = Nj * om - h * (g0 * A0 + g1 * A1 + g2 * A2)
+        if mask & M_S:
+            acc[I_S, j] += S
+        if mask & M_D:
+            acc[I_D, j] += f * (D3 + c * h * S1)
+        if mask & M_KP:
+            t3 = -Nj * Ax + g0 * T0 + g1 * T1 + g2 * T2 - nxny * D3
+            t1 = Nj * Bx + g0 * U0 + g1 * U1 + g2 * U2 - nxny * h * S1
+            acc[I_KP, j] += f * (t3 + c * t1)
+        if mask & M_NREG:
+            gI = g0 * I0 + g1 * I1 + g2 * I2
+            nxg = g0 * nx[0] + g1 * nx[1] + g2 * nx[2]
+            acc[I_NREG, j] += k * k * nxny * S - nxny * gI + nxg * nyI
 
-# ---------------------------------------------------------------------------
-# Maue edge line integrals (NReg, discontinuous elements)
-# ---------------------------------------------------------------------------
 
 @_jit
 def maue_edge_near(k, x, nx, v0, e1, e2, g_s, g_w, out):
@@ -529,13 +615,13 @@ def _dc_buffers(nt, n_eu):
 @_jit
 def _dc_row(row, mask, k, do_edges, X, NX, own_of, thr,
             centroids, v0, e1, e2, a2, n_hat, grad_N,
-            y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+            y_reg, w_reg, N_reg, tel_n, tel_w,
             edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
             edge_id, edge_sign, edge_first, slot, out,
             acc, ty, tw, tN, tmp, eout, E):
     """One collocation row of :func:`assemble_dc_rows` (writes out[:, row])."""
     Ne = v0.shape[0]
-    mask_n = mask & M_N                 # own element: N via Telles
+    mask_n = mask & M_N                 # near elements: N via Telles
     x = X[row]
     nx = NX[row]
     own = own_of[row]
@@ -547,20 +633,15 @@ def _dc_row(row, mask, k, do_edges, X, NX, own_of, thr,
         dc1 = centroids[e, 1] - x[1]
         dc2 = centroids[e, 2] - x[2]
         near = math.sqrt(dc0 * dc0 + dc1 * dc1 + dc2 * dc2) < thr[e]
-        if e == own:
-            own_element(mask, k, x, v0[e], e1[e], e2[e], grad_N[e],
-                        pol_n, pol_w, pol_n, pol_w, acc)
+        if near or e == own:
+            near = True
+            near_element(mask, k, x, nx, v0[e], e1[e], e2[e], n_hat[e],
+                         grad_N[e], y_reg[e], w_reg[e], N_reg, e == own, acc)
             if mask_n:
                 telles_rule(x, v0[e], e1[e], e2[e], a2[e], tel_n, tel_w,
                             tmp, ty, tw, tN)
                 element_ops(mask_n, k, x, nx, ty, tw, tN, n_hat[e],
                             grad_N[e], acc)
-            near = True
-        elif near:
-            telles_rule(x, v0[e], e1[e], e2[e], a2[e], tel_n, tel_w,
-                        tmp, ty, tw, tN)
-            element_ops(mask, k, x, nx, ty, tw, tN, n_hat[e],
-                        grad_N[e], acc)
         else:
             element_ops(mask, k, x, nx, y_reg[e], w_reg[e], N_reg,
                         n_hat[e], grad_N[e], acc)
@@ -583,7 +664,7 @@ def _dc_row(row, mask, k, do_edges, X, NX, own_of, thr,
 @_jit
 def assemble_dc_rows(row0, row1, mask, k, edges, X, NX, own_of, thr,
                      centroids, v0, e1, e2, a2, n_hat, grad_N,
-                     y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                     y_reg, w_reg, N_reg, tel_n, tel_w,
                      edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
                      edge_id, edge_sign, edge_first, slot, out, done):
     """
@@ -591,9 +672,8 @@ def assemble_dc_rows(row0, row1, mask, k, edges, X, NX, own_of, thr,
     (serial driver; :func:`assemble_dc_rows_par` is the parallel one).
 
     Same element treatment as ``DiscontinuousAssembler.assemble_many``:
-        - own element (``own_of[row] >= 0``): polar rule for S and NReg,
-          D = Kp = 0, N with the Telles rule;
-        - near elements (centroid distance < thr[e]): Telles rule;
+        - near elements (centroid distance < thr[e]) and the own element
+          ``own_of[row]``: closed-form rule, N with the Telles rule;
         - regular elements: shared rule ``y_reg, w_reg, N_reg``;
         - NReg with ``edges``: graded edge rule on near elements (own
           included), unique-edge table on regular elements.
@@ -613,7 +693,7 @@ def assemble_dc_rows(row0, row1, mask, k, edges, X, NX, own_of, thr,
     for row in range(row0, row1):
         _dc_row(row, mask, k, do_edges, X, NX, own_of, thr,
                 centroids, v0, e1, e2, a2, n_hat, grad_N,
-                y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                y_reg, w_reg, N_reg, tel_n, tel_w,
                 edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
                 edge_id, edge_sign, edge_first, slot, out,
                 acc, ty, tw, tN, tmp, eout, E)
@@ -623,7 +703,7 @@ def assemble_dc_rows(row0, row1, mask, k, edges, X, NX, own_of, thr,
 @_jit_par
 def assemble_dc_rows_par(row0, row1, mask, k, edges, X, NX, own_of, thr,
                      centroids, v0, e1, e2, a2, n_hat, grad_N,
-                     y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                     y_reg, w_reg, N_reg, tel_n, tel_w,
                      edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
                      edge_id, edge_sign, edge_first, slot, out, done):
     """Parallel driver of :func:`assemble_dc_rows` (prange over rows)."""
@@ -634,7 +714,7 @@ def assemble_dc_rows_par(row0, row1, mask, k, edges, X, NX, own_of, thr,
         acc, ty, tw, tN, tmp, eout, E = _dc_buffers(nt, n_eu)
         _dc_row(row, mask, k, do_edges, X, NX, own_of, thr,
                 centroids, v0, e1, e2, a2, n_hat, grad_N,
-                y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                y_reg, w_reg, N_reg, tel_n, tel_w,
                 edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
                 edge_id, edge_sign, edge_first, slot, out,
                 acc, ty, tw, tN, tmp, eout, E)
@@ -655,7 +735,6 @@ def pack_dc(assembler) -> dict:
     c = np.ascontiguousarray
     f64 = np.float64
     tel_n, tel_w = gauss_legendre_1d(10)
-    pol_n, pol_w = gauss_legendre_1d(12)
     edg_n, edg_w = gauss_legendre_1d(10)
     if assembler.maue_edge_terms:
         eu = dict(eu_t=c(assembler._eu_t, f64), eu_y=c(assembler._eu_y, f64),
@@ -682,13 +761,13 @@ def pack_dc(assembler) -> dict:
         n_hat=c(m.n_hat, f64), grad_N=c(assembler._grad_N, f64),
         y_reg=c(assembler._y_reg, f64), w_reg=c(assembler._w_reg_phys, f64),
         N_reg=c(assembler.N_reg, f64),
-        tel_n=tel_n, tel_w=tel_w, pol_n=pol_n, pol_w=pol_w,
+        tel_n=tel_n, tel_w=tel_w,
         edg_n=edg_n, edg_w=edg_w, **eu)
 
 
 _DC_ARGS = ("X", "NX", "own_of", "thr", "centroids", "v0", "e1", "e2", "a2",
             "n_hat", "grad_N", "y_reg", "w_reg", "N_reg", "tel_n", "tel_w",
-            "pol_n", "pol_w", "edg_n", "edg_w", "eu_t", "eu_y", "eu_c",
+            "edg_n", "edg_w", "eu_t", "eu_y", "eu_c",
             "eu_wL", "eu_s", "edge_id", "edge_sign", "edge_first")
 
 
@@ -778,10 +857,13 @@ def _c_row(row, mask, k, X, NX, conn, thr, centroids,
             dc1 = centroids[e, 1] - x[1]
             dc2 = centroids[e, 2] - x[2]
             if math.sqrt(dc0 * dc0 + dc1 * dc1 + dc2 * dc2) < thr[e]:
-                telles_rule(x, v0[e], e1[e], e2[e], a2[e], tel_n, tel_w,
-                            tmp, ty[:Qt], tw[:Qt], tN[:Qt])
-                element_ops(mask, k, x, nx, ty[:Qt], tw[:Qt], tN[:Qt],
-                            n_hat[e], grad_N[e], acc)
+                near_element(mask, k, x, nx, v0[e], e1[e], e2[e], n_hat[e],
+                             grad_N[e], y_reg[e], w_reg[e], N_reg, False, acc)
+                if mask & M_N:
+                    telles_rule(x, v0[e], e1[e], e2[e], a2[e], tel_n, tel_w,
+                                tmp, ty[:Qt], tw[:Qt], tN[:Qt])
+                    element_ops(M_N, k, x, nx, ty[:Qt], tw[:Qt], tN[:Qt],
+                                n_hat[e], grad_N[e], acc)
             else:
                 element_ops(mask, k, x, nx, y_reg[e], w_reg[e], N_reg,
                             n_hat[e], grad_N[e], acc)
@@ -804,7 +886,8 @@ def assemble_c_rows(row0, row1, mask, k, X, NX, conn, thr, centroids,
         - singular elements (``row`` is one of their nodes): Duffy rule
           for the local vertex of the node; Kp is skipped (zero with the
           facet normal);
-        - near elements (centroid distance < thr[e]): Telles rule;
+        - near elements (centroid distance < thr[e]): closed-form rule,
+          N with the Telles rule;
         - regular elements: shared rule ``y_reg, w_reg, N_reg``.
     Element results are added to the global columns ``conn[e, j]`` in
     element order (as ``np.bincount`` over the flat connectivity).
@@ -919,7 +1002,7 @@ def assemble_c(assembler, ops, pack=None, row0=0, row1=None,
 @_jit
 def _off_node_row(node, pts, ptr, conn, nops, mask, k, X, NX, own_of, thr,
                   centroids, v0, e1, e2, a2, n_hat, grad_N,
-                  y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                  y_reg, w_reg, N_reg, tel_n, tel_w,
                   edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
                   edge_id, edge_sign, edge_first, slot, out,
                   buf, acc, ty, tw, tN, tmp, eout, E):
@@ -931,7 +1014,7 @@ def _off_node_row(node, pts, ptr, conn, nops, mask, k, X, NX, own_of, thr,
         p = pts[i]
         _dc_row(0, mask, k, False, X[p:p + 1], NX[p:p + 1], own_of[p:p + 1],
                 thr, centroids, v0, e1, e2, a2, n_hat, grad_N,
-                y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                y_reg, w_reg, N_reg, tel_n, tel_w,
                 edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
                 edge_id, edge_sign, edge_first, slot, buf,
                 acc, ty, tw, tN, tmp, eout, E)
@@ -944,7 +1027,7 @@ def _off_node_row(node, pts, ptr, conn, nops, mask, k, X, NX, own_of, thr,
 @_jit
 def assemble_off_node_rows(row0, row1, pts, ptr, conn, mask, k, X, NX, own_of,
                            thr, centroids, v0, e1, e2, a2, n_hat, grad_N,
-                           y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                           y_reg, w_reg, N_reg, tel_n, tel_w,
                            edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
                            edge_id, edge_sign, edge_first, slot, out, done):
     """
@@ -963,7 +1046,7 @@ def assemble_off_node_rows(row0, row1, pts, ptr, conn, mask, k, X, NX, own_of,
         buf = np.empty((nops, 1, 3 * v0.shape[0]), dtype=np.complex128)
         _off_node_row(node, pts, ptr, conn, nops, mask, k, X, NX, own_of,
                       thr, centroids, v0, e1, e2, a2, n_hat, grad_N,
-                      y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                      y_reg, w_reg, N_reg, tel_n, tel_w,
                       edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
                       edge_id, edge_sign, edge_first, slot, out,
                       buf, acc, ty, tw, tN, tmp, eout, E)
@@ -974,7 +1057,7 @@ def assemble_off_node_rows(row0, row1, pts, ptr, conn, mask, k, X, NX, own_of,
 def assemble_off_node_rows_par(row0, row1, pts, ptr, conn, mask, k, X, NX,
                                own_of, thr, centroids, v0, e1, e2, a2, n_hat,
                                grad_N, y_reg, w_reg, N_reg, tel_n, tel_w,
-                               pol_n, pol_w, edg_n, edg_w, eu_t, eu_y, eu_c,
+                                edg_n, edg_w, eu_t, eu_y, eu_c,
                                eu_wL, eu_s, edge_id, edge_sign, edge_first,
                                slot, out, done):
     """Parallel driver of :func:`assemble_off_node_rows`."""
@@ -984,7 +1067,7 @@ def assemble_off_node_rows_par(row0, row1, pts, ptr, conn, mask, k, X, NX,
         buf = np.empty((nops, 1, 3 * v0.shape[0]), dtype=np.complex128)
         _off_node_row(node, pts, ptr, conn, nops, mask, k, X, NX, own_of,
                       thr, centroids, v0, e1, e2, a2, n_hat, grad_N,
-                      y_reg, w_reg, N_reg, tel_n, tel_w, pol_n, pol_w,
+                      y_reg, w_reg, N_reg, tel_n, tel_w,
                       edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
                       edge_id, edge_sign, edge_first, slot, out,
                       buf, acc, ty, tw, tN, tmp, eout, E)

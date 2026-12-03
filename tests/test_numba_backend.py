@@ -16,6 +16,7 @@ from acoustic_BEM.quadrature import (barycentric_projection_batch,  # noqa: E402
                                      telles_rule_batch,
                                      _telles_cubic_batch,
                                      map_to_physical_batch_rules,
+                                     map_to_physical_triangle_batch,
                                      standard_triangle_quad,
                                      shape_functions_P1,
                                      duffy_rule,
@@ -211,24 +212,69 @@ def test_map_rule_duffy():
             assert rel_err(N, N_ref[i]) < RTOL
 
 
-@pytest.mark.parametrize("bary", [(1 / 3, 1 / 3), (1 / 6, 1 / 6),
-                                  (2 / 3, 1 / 6), (0.05, 0.9),
-                                  (0.5, 0.0)])   # last: x on an edge
-def test_own_element(bary):
-    v0, e1, e2, _ = random_triangles(8, seed=9)
+@pytest.mark.parametrize("height", [0.5, 0.01, -0.01, None])
+def test_near_element(height):
+    """Closed-form near element: numba vs NumPy (None: x in the element)."""
+    v0, e1, e2, n_hat = random_triangles(8, seed=9)
     grad_N = p1_gradients(v0, e1, e2)
-    t_nodes, t_w = gauss_legendre_1d(12)
+    xi, wr = standard_triangle_quad(7)
+    Nq = shape_functions_P1(xi)
+    y, a2 = map_to_physical_triangle_batch(xi, v0, e1, e2)
+    w = wr[None] * a2[:, None]
     integ = ElementIntegratorCollocation(K)
+    ops = ("S", "D", "Kp", "NReg")
+    own = height is None
     for i in range(len(v0)):
-        x = v0[i] + bary[0] * e1[i] + bary[1] * e2[i]
-        ref = integ.own_element_ops(("S", "D", "Kp", "NReg"), x,
-                                    v0[i], e1[i], e2[i])
+        x = v0[i] + 0.2 * e1[i] + 0.3 * e2[i] + (height or 0.0) * n_hat[i]
+        nx = n_hat[i] if own else unit(np.array([0.3, -0.5, 0.8]))
+        s = slice(i, i + 1)
+        ref = integ.near_block(ops, x, nx, y[s], w[s], Nq, v0[s], e1[s],
+                               e2[s], n_hat[s], grad_N[s], in_plane=own)
         acc = np.zeros((5, 3), np.complex128)
-        nb.own_element(MASK_ALL, K, x, v0[i], e1[i], e2[i], grad_N[i],
-                       t_nodes, t_w, t_nodes, t_w, acc)
-        assert rel_err(acc[nb.I_S], ref["S"][0]) < RTOL
-        assert rel_err(acc[nb.I_NREG], ref["NReg"][0]) < RTOL
-        assert np.all(acc[[nb.I_D, nb.I_KP, nb.I_N]] == 0)
+        nb.near_element(MASK_ALL, K, x, nx, v0[i], e1[i], e2[i], n_hat[i],
+                        grad_N[i], y[i], w[i], Nq, own, acc)
+        for op in ops:
+            got = acc[nb.OP_ORDER.index(op)]
+            assert np.abs(got - ref[op][0]).max() < 1e-12, op
+        assert np.all(acc[nb.I_N] == 0)
+
+
+def test_near_block_matches_independent_quadrature():
+    """Closed-form rule vs fine polar (x in the element) and vs a fine
+    Gauss rule (x above the element), for a small element (kh = 0.1)."""
+    v0, e1, e2, n_hat = random_triangles(6, seed=12)
+    h = np.linalg.norm(e1, axis=1).max()
+    v0, e1, e2 = (a * 0.1 / (K * h) for a in (v0, e1, e2))
+    grad_N = p1_gradients(v0, e1, e2)
+    xi, wr = standard_triangle_quad(7)
+    Nq = shape_functions_P1(xi)
+    y, a2 = map_to_physical_triangle_batch(xi, v0, e1, e2)
+    w = wr[None] * a2[:, None]
+    g, gw = np.polynomial.legendre.leggauss(60)
+    g, gw = (g + 1) / 2, gw / 2
+    U, V = np.meshgrid(g, g, indexing="ij")
+    xf = np.stack([(U * (1 - V)).ravel(), (U * V).ravel()], axis=1)
+    wf = np.outer(gw * g, gw).ravel()
+    yf, _ = map_to_physical_triangle_batch(xf, v0, e1, e2)
+    integ = ElementIntegratorCollocation(K)
+    ops = ("S", "D", "Kp", "NReg")
+    for i in range(len(v0)):
+        s = slice(i, i + 1)
+        geo = (v0[s], e1[s], e2[s], n_hat[s], grad_N[s])
+        x = v0[i] + 0.3 * e1[i] + 0.3 * e2[i]
+        got = integ.near_block(ops, x, n_hat[i], y[s], w[s], Nq, *geo,
+                               in_plane=True)
+        ref = integ.own_element_ops(ops, x, v0[i], e1[i], e2[i],
+                                    n_theta=80, n_r=20)
+        for op in ("S", "NReg"):
+            assert rel_err(got[op], ref[op]) < 1e-6, op
+        x = x + 0.5 * np.sqrt(a2[i]) * n_hat[i]
+        nx = unit(np.array([0.3, -0.5, 0.8]))
+        got = integ.near_block(ops, x, nx, y[s], w[s], Nq, *geo)
+        ref = integ.fused_block(ops, x, nx, yf[s], wf[None] * a2[s, None],
+                                shape_functions_P1(xf), n_hat[s], grad_N[s])
+        for op in ops:
+            assert rel_err(got[op], ref[op]) < 1e-6, op
 
 
 @pytest.mark.parametrize("dist", [0.3, 0.03, 0.003])
@@ -429,3 +475,35 @@ def test_assembler_backend_numba(kind, verbose):
     assert asm._pack is pack
     asm.backend = "numpy"
     assert rel_err(got, asm.assemble("NReg", verbose=False)) < 1e-12
+
+
+def test_duffy_rule_clusters_at_singular_vertex():
+    corners = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+    for loc in range(3):
+        xi_eta, w = duffy_rule(n_leg=10, sing_vert_int=loc)
+        dist = np.linalg.norm(xi_eta[:, None] - corners[None], axis=2)
+        assert np.argmin(dist.min(axis=0)) == loc
+        assert np.isclose(w.sum(), 0.5)
+
+
+def test_box_mesh_backends_agree():
+    """Coplanar neighbours and right-angle edges: finite, numba == NumPy."""
+    from acoustic_BEM import (Body, Field, Mesh, box_mesh, ContinuousP1Mesh,
+                              DiscontinuousP1Mesh)
+    from acoustic_BEM.matrix_assembly import (ContinuousAssembler,
+                                              DiscontinuousAssembler)
+    V, F = box_mesh((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), 2)
+    m = Mesh(Body(V, F, np.ones(len(V), complex), None, frequency=100.0),
+             None, Field())
+    assert np.all(np.einsum("ij,ij->i", m.n_hat, m.centroids) > 0)  # outward
+    ig = ElementIntegratorCollocation(m.k)
+    for make in (lambda b: DiscontinuousAssembler(DiscontinuousP1Mesh(m), ig,
+                                                  backend=b),
+                 lambda b: ContinuousAssembler(ContinuousP1Mesh(m), ig,
+                                               backend=b)):
+        ops = ("S", "D", "Kp", "NReg")
+        ref = make("numpy").assemble_many(ops, verbose=False)
+        got = make("numba").assemble_many(ops, verbose=False)
+        for op in ops:
+            assert np.all(np.isfinite(ref[op])), op
+            assert rel_err(got[op], ref[op]) < 1e-11, op

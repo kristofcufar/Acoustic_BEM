@@ -8,6 +8,7 @@ from acoustic_BEM.quadrature import (map_to_physical_triangle_batch,
                                gauss_legendre_1d)
 
 from acoustic_BEM.mesh import Mesh
+from acoustic_BEM.analytic import green_remainder, singular_part
 
 
 def p1_gradients(v0: np.ndarray, e1: np.ndarray, e2: np.ndarray) -> np.ndarray:
@@ -409,7 +410,8 @@ class ElementIntegratorCollocation:
                     w: np.ndarray,
                     N: np.ndarray,
                     n_y: np.ndarray,
-                    grad_N: np.ndarray | None = None) -> dict[str, np.ndarray]:
+                    grad_N: np.ndarray | None = None,
+                    remainder: bool = False) -> dict[str, np.ndarray]:
         """
         Several boundary operators on a block of K elements in one pass.
 
@@ -430,6 +432,8 @@ class ElementIntegratorCollocation:
             grad_N (np.ndarray | None): Surface gradients of the P1 shape
                 functions, shape (K, 3, 3) [element, function, xyz].
                 Required for "NReg".
+            remainder (bool): Use only the smooth part of G (see
+                ``near_block``). Not available for "N".
 
         Returns:
             dict[str, np.ndarray]: Operator -> local rows, shape (K, 3).
@@ -441,6 +445,8 @@ class ElementIntegratorCollocation:
         r_hat = d / r[..., None]
         Gv = np.exp(1j * k * r) / (4.0 * np.pi * r)
         dGr = Gv * (1j * k - 1.0 / r)
+        if remainder:
+            Gv, dGr = green_remainder(r, k)
 
         if N.ndim == 2:
             def integ(f):
@@ -484,3 +490,42 @@ class ElementIntegratorCollocation:
             else:
                 raise ValueError(f"Unsupported operator: {op}")
         return out
+
+    def near_block(self,
+                   ops: tuple[str, ...],
+                   x: np.ndarray,
+                   n_x: np.ndarray,
+                   y: np.ndarray,
+                   w: np.ndarray,
+                   N: np.ndarray,
+                   v0: np.ndarray,
+                   e1: np.ndarray,
+                   e2: np.ndarray,
+                   n_y: np.ndarray,
+                   grad_N: np.ndarray,
+                   in_plane: np.ndarray | bool = False
+                   ) -> dict[str, np.ndarray]:
+        """
+        Operators S, D, Kp, NReg on K elements close to (or containing) x.
+
+        The singular part of G is integrated exactly (``analytic.py``), the
+        smooth remainder with the standard rule ``y, w, N``.
+
+        Args:
+            in_plane (bool | np.ndarray): True for the element that contains
+                x in its interior, shape (K,).
+            Others: see :meth:`fused_block`.
+
+        Returns:
+            dict[str, np.ndarray]: Operator -> local rows, shape (K, 3).
+        """
+        out = self.fused_block(ops, x, n_x, y, w, N, n_y, grad_N,
+                               remainder=True)
+        S, D, Kp, I = singular_part(x, n_x, v0, e1, e2, n_y, grad_N, self.k,
+                                    in_plane)
+        nxny = n_y @ n_x
+        NReg = (self.k**2 * nxny[:, None] * S
+                - nxny[:, None] * np.einsum("kji,ki->kj", grad_N, I)
+                + (grad_N @ n_x) * np.einsum("ki,ki->k", n_y, I)[:, None])
+        part = {"S": S, "D": D, "Kp": Kp, "NReg": NReg}
+        return {op: out[op] + part[op] for op in ops}

@@ -194,3 +194,35 @@ def test_field_close_to_surface(kind):
     assert err(near_threshold=0) > 0.05
     # batching does not change the result
     assert np.isclose(err(batch_size=7), err(), rtol=1e-10)
+
+
+def test_regularized_alpha():
+    """alpha="regularized" keeps BM at the direct level at low ka on an
+    irregular mesh (i/k does not) and still removes the resonance at
+    ka = pi."""
+    V, F = icosphere(3)
+    h = np.linalg.norm(V[F[:, 0]] - V[F[:, 1]], axis=1).mean()
+    V = V + 0.25 * h * np.random.default_rng(4).normal(size=V.shape) / 3**0.5
+    V /= np.linalg.norm(V, axis=1)[:, None]
+    mesh = Mesh(Body(V, F, Neumann_BC=np.ones(len(V), complex),
+                     Dirichlet_BC=None, frequency=FREQ), None, Field(c0=C0))
+    asm = ContinuousAssembler(ContinuousP1Mesh(mesh, "off_node"),
+                              ElementIntegratorCollocation(k=mesh.k))
+    solver = BEMSolver(asm)
+
+    def errors(ka):
+        asm.set_k(ka)
+        M = solver.assemble_matrices(("S", "D", "Kp", "NReg"), verbose=False)
+        mesh.Neumann_BC = ka * hn(0, ka, True) * np.ones(len(V))
+        sols = (solver.solve_direct(M, verbose=False),
+                solver.solve_burton_miller(M, alpha="regularized",
+                                           verbose=False),
+                solver.solve_burton_miller(M, alpha=1j / ka, verbose=False))
+        return [np.linalg.norm(s / hn(0, ka) - 1) / len(V)**0.5 for s in sols]
+
+    direct, reg, ik = errors(0.1)
+    assert reg < 1.5 * direct < ik
+    direct, reg, _ = errors(np.pi)
+    assert reg < 0.01 < direct
+    with pytest.raises(ValueError):
+        solver.solve_burton_miller({}, alpha="typo")
