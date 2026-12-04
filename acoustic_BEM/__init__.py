@@ -21,7 +21,7 @@ from acoustic_BEM.matrix_assembly import (ContinuousAssembler,
 from acoustic_BEM.mesh import Mesh
 from acoustic_BEM.solve import BEMSolver
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 __all__ = ["BEMSolver", "Body", "ContinuousAssembler", "ContinuousP1Mesh",
            "DiscontinuousAssembler", "DiscontinuousP1Mesh",

@@ -19,6 +19,7 @@ scattered by bodies in an unbounded medium.
    theory
    examples
    code
+   changelog
 
 Indices
 -------
