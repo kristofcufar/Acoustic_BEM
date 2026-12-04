@@ -8,6 +8,8 @@ Boundary element method for exterior acoustic problems (Helmholtz equation in
 - Direct formulation, and Burton-Miller to avoid fictitious resonances
 - NumPy reference path, and an optional compiled multi-core path (numba)
 
+.. docs-start
+
 Installation
 ------------
 
@@ -33,7 +35,7 @@ Sound radiated by a vibrating box:
                               Field, Mesh, box_mesh)
 
     nodes, elements = box_mesh(center=(0, 0, 0), size=(1, 1, 1), divisions=4)
-    q = np.ones(len(nodes))                     # normal derivative of φ
+    q = np.ones(len(nodes))           # normal derivative of the pressure
     body = Body(nodes, elements, Neumann_BC=q, Dirichlet_BC=None, frequency=100)
     mesh = Mesh(body, None, Field())
 
@@ -45,10 +47,37 @@ Sound radiated by a vibrating box:
 
 Use ``assembler.set_frequency(f)`` for frequency sweeps: the geometry is reused.
 
-Tests
------
+The `example notebooks
+<https://github.com/kristofcufar/Acoustic_BEM/tree/master/examples>`__ show
+radiation, scattering, frequency sweeps and the accuracy of the method.
+
+Development
+-----------
+
+Run the tests and build the documentation:
 
 .. code-block:: console
 
     $ python -m pip install -e .[fast,dev]
     $ python -m pytest tests
+    $ python -m sphinx -b html docs/source docs/build/html
+
+Citation
+--------
+
+If you use this package in your research, please cite it, with the version you
+used:
+
+.. code-block:: bibtex
+
+    @software{acoustic_bem,
+      author = {Čufar, Krištof},
+      title  = {Acoustic\_BEM: Boundary element method for exterior acoustic problems},
+      year   = {2026},
+      url    = {https://github.com/kristofcufar/Acoustic_BEM}
+    }
+
+License
+-------
+
+MIT

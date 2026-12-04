@@ -13,9 +13,18 @@
 # documentation root, use os.path.abspath to make it absolute, like shown here.
 #
 import os
+import shutil
 import sys
+from pathlib import Path
 sys.path.insert(0, os.path.abspath('.'))
 sys.path.insert(0, os.path.abspath('../..'))
+
+# Sphinx reads only files below this directory: copy the example notebooks.
+_here = Path(__file__).resolve().parent
+shutil.rmtree(_here / 'notebooks', ignore_errors=True)
+(_here / 'notebooks').mkdir()
+for _notebook in (_here.parents[1] / 'examples').glob('*.ipynb'):
+    shutil.copy2(_notebook, _here / 'notebooks')
 
 
 # -- Project information -----------------------------------------------------
@@ -25,10 +34,10 @@ copyright = '2026, Krištof Čufar'
 author = 'Krištof Čufar'
 one_line_description = 'Boundary element method for exterior acoustic problems.'
 
-# The short X.Y version
-version = '0.1'
 # The full version, including alpha/beta/rc tags
-release = '0.1.0'
+from acoustic_BEM import __version__ as release
+# The short X.Y version
+version = '.'.join(release.split('.')[:2])
 
 
 # -- General configuration ---------------------------------------------------
@@ -45,24 +54,26 @@ extensions = [
     'sphinx.ext.viewcode',
     # Copy button in code cells
     'sphinx_copybutton',
-    # Add support for the Google docstring format
-    'sphinx.ext.napoleon', 
-
-    # 'myst_parser', # For Markdown support
+    # Add support for the NumPy docstring format
+    'sphinx.ext.napoleon',
+    'sphinx.ext.mathjax',
+    # Notebooks
+    'myst_nb',
 ]
+
+nb_execution_mode = 'off'   # show the stored outputs
 
 # Defined here: https://sphinx-copybutton.readthedocs.io/en/latest/use.html#using-regexp-prompt-identifiers
 copybutton_prompt_text = r">>> |\.\.\. |\$ |In \[\d*\]: | {2,5}\.\.\.: | {5,8}: "
 copybutton_prompt_is_regexp = True
 
+napoleon_use_ivar = True    # attributes as a list, not as link targets
 napoleon_custom_sections = ['Tags', 'Main methods']
 
 autodoc_default_options = {
     'members': True,
-    'private-members': True,
-    'special-members': '__init__, __call__, __setattr__',
+    'inherited-members': True,
     'member-order': 'bysource',
-    'show-inheritance': None,
 }
 
 # Add any paths that contain templates here, relative to this directory.
@@ -71,7 +82,7 @@ templates_path = ['_templates']
 # The suffix(es) of source filenames.
 # You can specify multiple suffix as a list of string:
 #
-source_suffix = {'.rst': 'restructuredtext', '.md': 'restructuredtext'}
+source_suffix = {'.rst': 'restructuredtext'}
 
 # The master toctree document.
 master_doc = 'index'

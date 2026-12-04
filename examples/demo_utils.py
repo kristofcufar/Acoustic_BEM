@@ -41,11 +41,21 @@ def set_style() -> None:
 
 def sphere_mesh(levels: int, radius: float = 1.0
                 ) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Sphere made from an icosahedron; each level splits every triangle in 4.
+    """Sphere made from an icosahedron, with outward normals.
 
-    Returns:
-        nodes (N, 3) and elements (20 * 4**levels, 3), normals outward.
+    Parameters
+    ----------
+    levels : int
+        Number of refinements. Each one splits every triangle in 4.
+    radius : float, default 1.0
+        Radius of the sphere.
+
+    Returns
+    -------
+    nodes : ndarray, shape (N, 3)
+        Node coordinates.
+    elements : ndarray, shape (M, 3)
+        Connectivity.
     """
     t = (1 + 5**0.5) / 2
     nodes = [np.array(v, float) / np.hypot(1, t) for v in (
@@ -77,9 +87,23 @@ def sphere_mesh(levels: int, radius: float = 1.0
 
 def exact_sphere(points: np.ndarray, k: float, n: int = 0,
                  radius: float = 1.0) -> np.ndarray:
-    """
-    Exact exterior solution for a sphere with ∂φ/∂n = P_n(cos θ) on its
-    surface: n = 0 is the pulsating sphere, n = 1 the oscillating one.
+    """Exact pressure around a sphere with ∂φ/∂n = P_n(cos θ) on its surface.
+
+    Parameters
+    ----------
+    points : ndarray, shape (..., 3)
+        Points on or outside the sphere.
+    k : float
+        Wavenumber.
+    n : int, default 0
+        0 is the pulsating sphere, 1 the oscillating one.
+    radius : float, default 1.0
+        Radius of the sphere.
+
+    Returns
+    -------
+    ndarray, shape (...)
+        Complex pressure.
     """
     def h(x, derivative=False):
         return (spherical_jn(n, x, derivative)
@@ -97,16 +121,25 @@ def relative_error(value: np.ndarray, exact: np.ndarray) -> float:
 
 def sphere_solver(levels: int, kind: str, k: float,
                   shift_factor: float = 0.4, **options) -> BEMSolver:
-    """
-    Solver for the unit sphere.
+    """Solver for the unit sphere with q = 1.
 
-    Args:
-        levels (int): Refinement level of ``sphere_mesh``.
-        kind (str): "vertex" or "off_node" (continuous elements), or
-            "discontinuous".
-        k (float): Wavenumber.
-        shift_factor (float): Shift of the interior collocation points.
-        options: Passed to the assembler.
+    Parameters
+    ----------
+    levels : int
+        Refinement level of ``sphere_mesh``.
+    kind : {"vertex", "off_node", "discontinuous"}
+        Element type; the first two are continuous.
+    k : float
+        Wavenumber.
+    shift_factor : float, default 0.4
+        Shift of the interior collocation points.
+    **options
+        Passed to the assembler.
+
+    Returns
+    -------
+    BEMSolver
+        Solver for this problem.
     """
     nodes, elements = sphere_mesh(levels)
     field = Field()
@@ -123,17 +156,26 @@ def sphere_solver(levels: int, kind: str, k: float,
 
 def cached(name: str, compute, params: dict, recompute: bool = False
            ) -> dict[str, np.ndarray]:
-    """
-    Result of a slow computation, stored in ``data/<name>.npz``.
+    """Result of a slow computation, stored in ``data/<name>.npz``.
 
-    The file is used if it exists and was made with the same ``params``.
-    It does not notice changes of the library: set ``recompute`` after those.
+    The file is used if it exists and was made with the same ``params``. It
+    does not notice changes of the library: set ``recompute`` after those.
 
-    Args:
-        name (str): File name without the extension.
-        compute (callable): ``compute(**params)`` returns a dict of arrays.
-        params (dict): Parameters (JSON types).
-        recompute (bool): Ignore the stored file.
+    Parameters
+    ----------
+    name : str
+        File name without the extension.
+    compute : callable
+        ``compute(**params)`` returns a dict of arrays.
+    params : dict
+        Parameters (JSON types).
+    recompute : bool, default False
+        Ignore the stored file.
+
+    Returns
+    -------
+    dict of str to ndarray
+        Result of ``compute``.
     """
     path = DATA_DIR / f"{name}.npz"
     key = json.dumps(params, sort_keys=True)
@@ -168,15 +210,26 @@ def plot_surface(ax, nodes: np.ndarray, elements: np.ndarray,
 
 def animate(fig, update, frames: int = 24, fps: int = 12,
             dpi: int = 80) -> Image:
-    """
-    Endless animation of one period, stored in the notebook as animated PNG.
+    """Endless animation of one period, stored as animated PNG.
 
-    Args:
-        fig (Figure): Figure to animate. It is closed afterwards.
-        update (callable): ``update(phase)`` changes the artists of the figure
-            to the phase ωt, from 0 to 2π.
-        frames, fps, dpi (int): Frames per period, frames per second and
-            resolution.
+    Parameters
+    ----------
+    fig : Figure
+        Figure to animate. It is closed afterwards.
+    update : callable
+        ``update(phase)`` changes the artists of the figure to the phase ωt,
+        from 0 to 2π.
+    frames : int, default 24
+        Frames per period.
+    fps : int, default 12
+        Frames per second.
+    dpi : int, default 80
+        Resolution.
+
+    Returns
+    -------
+    Image
+        Animation for the notebook output.
     """
     for _ in range(2):              # the layout settles in the second pass
         fig.draw_without_rendering()
@@ -207,7 +260,7 @@ TRIANGLE = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.75**0.5, 0.0]])
 
 
 def to_triangle(xi_eta: np.ndarray) -> np.ndarray:
-    """Reference coordinates (..., 2) -> points on ``TRIANGLE`` (..., 3)."""
+    """Map reference coordinates to points on ``TRIANGLE``."""
     v0, v1, v2 = TRIANGLE
     return (v0 + xi_eta[..., :1] * (v1 - v0) + xi_eta[..., 1:] * (v2 - v0))
 
@@ -222,17 +275,23 @@ def plot_rule(ax, xi_eta: np.ndarray, title: str = "", **kwargs) -> None:
 
 def element_integral(op: str, x: np.ndarray, rule: tuple, k: float
                      ) -> np.ndarray:
-    """
-    Integral of a boundary operator over ``TRIANGLE`` for the point x.
+    """Integral of a boundary operator over ``TRIANGLE`` for the point x.
 
-    Args:
-        op (str): "S", "D", "Kp" or "NReg"; the normal at x is +z.
-        x (np.ndarray): Point, shape (3,).
-        rule (tuple): Reference points (Q, 2) and weights (Q,).
-        k (float): Wavenumber.
+    Parameters
+    ----------
+    op : {"S", "D", "Kp", "NReg"}
+        Operator. The normal at x is +z.
+    x : ndarray, shape (3,)
+        Point.
+    rule : tuple of ndarray, shapes (Q, 2) and (Q,)
+        Reference points and weights.
+    k : float
+        Wavenumber.
 
-    Returns:
-        np.ndarray: One value for each of the three P1 shape functions.
+    Returns
+    -------
+    ndarray, shape (3,)
+        One value for each P1 shape function.
     """
     v0, e1, e2 = TRIANGLE[:1], TRIANGLE[1:2] - TRIANGLE[0], TRIANGLE[2:]
     n = np.array([0.0, 0.0, 1.0])
@@ -243,9 +302,23 @@ def element_integral(op: str, x: np.ndarray, rule: tuple, k: float
 
 
 def reference_rule(xi: float, eta: float, n: int = 200) -> tuple:
-    """
-    Very fine rule for integrands with a peak at (xi, eta): the triangle is
-    split in three there, with a Duffy rule of n² points on each part.
+    """Very fine rule for integrands with a peak at (xi, eta).
+
+    The triangle is split in three there, with a Duffy rule on each part.
+
+    Parameters
+    ----------
+    xi, eta : float
+        Reference coordinates of the peak.
+    n : int, default 200
+        Number of points per direction of the Duffy rules.
+
+    Returns
+    -------
+    points : ndarray, shape (3n², 2)
+        Reference coordinates of the points.
+    weights : ndarray, shape (3n²,)
+        Quadrature weights.
     """
     corners = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
     peak = np.array([xi, eta])

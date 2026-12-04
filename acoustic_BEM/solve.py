@@ -1,3 +1,4 @@
+"""Solution of the boundary integral equations and field evaluation."""
 import numpy as np
 from tqdm.auto import tqdm
 
@@ -11,28 +12,33 @@ from acoustic_BEM.quadrature import (map_to_physical_triangle_batch,
 
 
 class BEMSolver:
-    """
-    Boundary Element Method solver for acoustic problems.
+    """Boundary element solver for exterior acoustic problems.
 
-    Handles matrix assembly, application of boundary conditions, and
-    solution of the linear system for both continuous and discontinuous
-    element formulations.
+    The boundary data of the mesh decide what is solved for: the pressure φ if
+    Neumann data q = ∂φ/∂n are given, and q if Dirichlet data φ are given.
 
-    Attributes:
-        assembler (ContinuousAssembler | DiscontinuousAssembler): Assembler
-            object for building matrices.
-        interior_collocation (bool): True if the collocation points lie
-            inside the elements.
+    Parameters
+    ----------
+    assembler : ContinuousAssembler or DiscontinuousAssembler
+        Assembler of the operator matrices.
+
+    Attributes
+    ----------
+    assembler : ContinuousAssembler or DiscontinuousAssembler
+        Assembler of the operator matrices.
+    element_mesh : ContinuousP1Mesh or DiscontinuousP1Mesh
+        Element mesh of the assembler.
+    mesh : Mesh
+        Geometric mesh.
+    interior_collocation : bool
+        True if the collocation points lie inside the elements.
+    phi : ndarray, shape (num_dofs,)
+        Pressure φ at the DOFs. Set by the solve methods.
+    q : ndarray, shape (num_dofs,)
+        Normal derivative q = ∂φ/∂n at the DOFs. Set by the solve methods.
     """
 
     def __init__(self, assembler: ContinuousAssembler | DiscontinuousAssembler):
-        """Initialize the solver.
-
-        Args:
-            assembler (ContinuousAssembler | DiscontinuousAssembler):
-                Collocation assembler for either continuous or discontinuous
-                elements.
-        """
         self.assembler = assembler
         self.element_mesh = assembler.element_mesh
         self.mesh = assembler.mesh
@@ -44,44 +50,48 @@ class BEMSolver:
                           ops: tuple[str, ...] = ("S","D","Kp","NReg"),
                           verbose: bool = True,
                           ) -> dict[str, np.ndarray]:
-        """
-        Assemble selected operator matrices.
+        """Assemble operator matrices.
 
-        Args:
-            ops (tuple[str, ...]): Any subset of {"S","D","Kp","NReg"}.
-            verbose (bool): Show progress bars if True.
+        Parameters
+        ----------
+        ops : tuple of str, default ("S", "D", "Kp", "NReg")
+            Operators (see ``ElementIntegratorCollocation``).
+        verbose : bool, default True
+            Show a progress bar.
 
-        Returns:
-            dict[str, np.ndarray]: Assembled matrices.
+        Returns
+        -------
+        dict of str to ndarray, shape (num_dofs, num_dofs)
+            Matrix of each operator.
         """
         # One fused pass over all operators (shared kernel evaluations).
         return self.assembler.assemble_many(tuple(ops), verbose=verbose)
 
     def solve_direct(self,
                      matrices: dict[str, np.ndarray] | None = None,
-                     jump_coeff: np.ndarray | None = None,
+                     jump_coeff: float | np.ndarray | None = None,
                      verbose: bool = True) -> np.ndarray:
-        """
-        Solve equation:
+        """Solve the boundary integral equation (D - C) φ = S q.
 
-            (D - C) φ = S q
+        This equation fails near the fictitious resonances. Use
+        ``solve_burton_miller`` there.
 
-        for the unknown boundary quantity. For exterior problems:
+        Parameters
+        ----------
+        matrices : dict of str to ndarray, optional
+            Matrices "S" and "D". Assembled if not given.
+        jump_coeff : float or ndarray, shape (num_dofs,), optional
+            Free-term coefficients C, one per matrix row. By default 0.5 for
+            interior collocation points and ``mesh.jump_coefficients`` at
+            nodes.
+        verbose : bool, default True
+            Show a progress bar.
 
-        - bc_type="Dirichlet": given φ on Γ, solve for q = ∂φ/∂n on Γ
-        - bc_type="Neumann": given q = ∂φ/∂n on Γ, solve for φ on Γ
-
-        Args:
-            matrices (dict[str, np.ndarray] | None): Pre-assembled operator
-                matrices {"S","D"}. If None, assembles them.
-            jump_coeff (np.ndarray | None): Jump coefficients at collocation
-                points. None uses the mesh's jump_coefficients at nodes and
-                0.5 at interior points.
-            verbose (bool): Show progress information.
-
-        Returns:
-            np.ndarray: Solution vector for the unknown boundary quantity
-                at DOF nodes.
+        Returns
+        -------
+        ndarray, shape (num_dofs,)
+            Unknown boundary quantity at the DOFs: φ for Neumann data, q for
+            Dirichlet data.
         """
         if matrices is None:
             matrices = self.assemble_matrices(ops=("S","D"), verbose=verbose)
@@ -91,54 +101,52 @@ class BEMSolver:
 
     def solve_burton_miller(self,
                             matrices: dict[str, np.ndarray] | None = None,
-                            jump_coeff: np.ndarray | None = None,
+                            jump_coeff: float | np.ndarray | None = None,
                             alpha: complex | str = "regularized",
                             verbose: bool = True,
                             hbie_jump: float | np.ndarray = 0.5,
                             ) -> np.ndarray:
-        """
-        Solve the BIE via the Burton–Miller combined formulation.
+        """Solve the Burton-Miller equation, free of fictitious resonances.
 
-        This method forms a linear combination of the standard boundary equation
-        and its normal-derivative equation to remove spurious resonances.
+        It combines the boundary integral equation and its normal derivative::
 
-        The combined equation is taken (for exterior problems) in the form:
-            (D - C) φ + α N φ = S q + α (C_h + K') q,
             [(D - C) + α N] φ = [S + α (C_h + K')] q
 
-        where C is the double-layer (CBIE) jump term and C_h the jump term of
-        the hypersingular equation (HBIE). On smooth surfaces both are 0.5.
-        For continuous elements collocated at mesh vertices, C follows the
-        solid angle of the faceted mesh, while K' is evaluated with the facet
-        normal on the elements adjacent to x (zero contribution), which is
+        Parameters
+        ----------
+        matrices : dict of str to ndarray, optional
+            Matrices "S", "D", "Kp" (K') and "NReg" (N). Assembled if not
+            given.
+        jump_coeff : float or ndarray, shape (num_dofs,), optional
+            Free-term coefficients C, one per matrix row. By default 0.5 for
+            interior collocation points and ``mesh.jump_coefficients`` at
+            nodes.
+        alpha : complex or "regularized", default "regularized"
+            Coupling parameter α. "regularized" uses ``regularized_alpha`` and
+            needs a closed mesh. Give a number for open meshes, e.g. i/k.
+        verbose : bool, default True
+            Show a progress bar.
+        hbie_jump : float or ndarray, shape (num_dofs,), default 0.5
+            Free-term coefficients C_h of the normal-derivative equation.
+
+        Returns
+        -------
+        ndarray, shape (num_dofs,)
+            Unknown boundary quantity at the DOFs: φ for Neumann data, q for
+            Dirichlet data.
+
+        Raises
+        ------
+        ValueError
+            Unknown name for ``alpha``, or "regularized" on a mesh that is not
+            closed or not consistently oriented.
+
+        Notes
+        -----
+        C and C_h are both 0.5 on smooth surfaces. For collocation at the
+        nodes, C follows the solid angle of the faceted mesh. K' uses the facet
+        normal on the elements around the node, where it is zero. This is
         consistent with C_h = 0.5.
-
-        The default coupling is α = ik/(k² + μ) (see ``regularized_alpha``);
-        open meshes need an explicit α, e.g. i/k.
-            S  : single layer (G)
-            D  : double layer (∂G/∂n_y)
-            K' : adjoint double layer (∂G/∂n_x)
-            N  : hypersingular (∂²G/∂n_x∂n_y)
-
-        Given boundary data, the method solves for the complementary unknown:
-        - bc_type="Neumann": given q = ∂φ/∂n, solve for φ on Γ
-        - bc_type="Dirichlet": given φ on Γ, solve for q = ∂φ/∂n on Γ
-
-        Args:
-            matrices (dict[str, np.ndarray] | None): Pre-assembled operator
-                matrices {"S","D","Kp","NReg"}. If None, assembles them.
-            jump_coeff (np.ndarray | None): Jump coefficients at collocation
-                points. None uses the mesh's jump_coefficients at nodes and
-                0.5 at interior points.
-            alpha (complex | str): Coupling parameter α, or "regularized"
-                (default; closed meshes only).
-            verbose (bool): Show progress information.
-            hbie_jump (float | np.ndarray): Jump term C_h of the HBIE.
-                Defaults to 0.5.
-
-        Returns:
-            np.ndarray: Solution vector (φ for Neumann input,
-                or q for Dirichlet input).
         """
         if isinstance(alpha, str):
             if alpha != "regularized":
@@ -156,9 +164,9 @@ class BEMSolver:
                            matrices["S"] + alpha * (Ch + matrices["Kp"]))
 
     def _solve(self, A_phi: np.ndarray, A_q: np.ndarray) -> np.ndarray:
-        """
-        Solve A_phi φ = A_q q for the quantity that is not prescribed on the
-        mesh. Stores both as ``potential_BC`` (φ) and ``velocity_BC`` (q).
+        """Solve A_phi φ = A_q q for the quantity that is not prescribed.
+
+        Stores both as attributes ``phi`` and ``q``.
         """
         to_dofs = self.element_mesh.map_bc_from_geometric
         if self.mesh.Dirichlet_BC is not None:
@@ -169,26 +177,33 @@ class BEMSolver:
             solution = phi = np.linalg.solve(A_phi, A_q @ q)
         else:
             raise ValueError("No boundary condition values provided.")
-        self.potential_BC = phi
-        self.velocity_BC = q
+        self.phi = phi
+        self.q = q
         return solution
 
     def regularized_alpha(self) -> complex:
-        """
-        Burton-Miller coupling α = ik / (k² + μ) (Langrenne et al., 2015).
+        """Burton-Miller coupling α = ik / (k² + μ) (Langrenne et al., 2015).
 
-        α = i/k grows without bound as k -> 0, and the error of the
-        hypersingular equation then dominates. Here α -> 0 instead (direct
-        CBIE), and α -> i/k at high k. μ = (π/a)² with a the radius of the
-        sphere of equal volume: π/a is a lower bound for the first
-        fictitious wavenumber of any body (Faber-Krahn inequality), so α is
-        at least half of i/k where fictitious resonances can occur.
+        Returns
+        -------
+        complex
+            Coupling parameter for the current wavenumber.
 
-        Returns:
-            complex: Coupling parameter for the current wavenumber.
+        Raises
+        ------
+        ValueError
+            The mesh is not closed or not consistently oriented.
 
-        Raises:
-            ValueError: The mesh is not closed or not consistently oriented.
+        Notes
+        -----
+        α = i/k grows without bound as k tends to 0, and the error of the
+        hypersingular equation then dominates. Here α tends to 0 instead
+        (direct formulation), and to i/k at high k.
+
+        μ = (π/a)², with a the radius of the sphere of equal volume. π/a is a
+        lower bound for the first fictitious wavenumber of any body
+        (Faber-Krahn inequality), so α is at least half of i/k where fictitious
+        resonances can occur.
         """
         m = self.mesh
         area_vec = 0.5 * np.cross(m.e1, m.e2)
@@ -211,52 +226,59 @@ class BEMSolver:
                        verbose: bool = True,
                        batch_size: int = 2000,
                        near_threshold: float = 2.0) -> np.ndarray:
-        """
-        Evaluate the potential at domain points using boundary solution.
+        """Evaluate the pressure at points in the medium.
 
-        For discontinuous elements, the solution at DOFs is automatically
-        interpolated within each element using P1 shape functions.
+        An incident wave is not included: add it to get the total pressure.
 
-        Field points are processed in batches of ``batch_size`` to bound peak
-        memory to approximately ``batch_size * num_elements * num_quad * 80``
-        bytes.  The default of 2000 keeps peak usage below ~1.2 GB for the
-        typical mesh size.
+        Parameters
+        ----------
+        field_points : ndarray, shape (P, 3)
+            Points outside the bodies.
+        phi : ndarray, shape (num_dofs,), optional
+            Pressure at the DOFs. By default from the last solution.
+        q : ndarray, shape (num_dofs,), optional
+            Normal derivative of the pressure at the DOFs. By default from the
+            last solution.
+        quad_order : {1, 3, 7}, default 3
+            Number of points of the standard triangle rule.
+        verbose : bool, default True
+            Show a progress bar.
+        batch_size : int, default 2000
+            Number of field points per batch. Reduce it if memory is tight.
+        near_threshold : float, default 2.0
+            Elements whose centroid is closer to the field point than this
+            factor times their longest edge are integrated with closed-form
+            singular integrals. Without them the field close to the surface is
+            wrong. 0 disables them.
 
-        Args:
-            field_points (np.ndarray): Array of M points, shape (M,3).
-            phi (np.ndarray | None): Boundary potential at DOF nodes,
-                shape (num_dofs,), or None.
-            q (np.ndarray | None): Boundary normal derivative at DOF nodes,
-                shape (num_dofs,), or None.
-            quad_order (int, optional): Triangle quadrature order.
-                Defaults to 3.
-            verbose (bool): Show progress bar.
-            batch_size (int): Number of field points per batch. Reduce if
-                memory is tight; increase for faster evaluation on machines
-                with abundant RAM.
-            near_threshold (float): Elements whose centroid is closer to the
-                field point than ``near_threshold`` times the element size
-                are integrated with closed-form singular integrals. Without
-                them the field close to the surface is wrong. 0 disables it.
+        Returns
+        -------
+        ndarray, shape (P,)
+            Complex pressure at the points.
 
-        Returns:
-            np.ndarray: Complex potential at field points, shape (M,).
+        Raises
+        ------
+        ValueError
+            ``phi`` or ``q`` is not given and there is no solution yet.
+
+        Notes
+        -----
+        Peak memory is about 150 bytes times ``batch_size``, the number of
+        elements and ``quad_order``: 0.9 GB per 1000 elements by default.
         """
         if phi is None:
             try:
-                phi = self.potential_BC
+                phi = self.phi
             except AttributeError:
-                raise ValueError("Boundary potential not found. Provide as "
-                "Dirichlet BC or run solve_direct to compute from Neumann "
-                "boundary conditions.")
+                raise ValueError("No boundary pressure: pass phi or run a "
+                                 "solve method first.")
 
         if q is None:
             try:
-                q = self.velocity_BC
+                q = self.q
             except AttributeError:
-                raise ValueError("Boundary normal derivative not found. "
-                "Provide as Neumann BC or run solve_direct to compute from "
-                "Dirichlet boundary conditions.")
+                raise ValueError("No boundary normal derivative: pass q or "
+                                 "run a solve method first.")
 
         # Set up quadrature
         xi_eta, w = standard_triangle_quad(quad_order)
@@ -321,19 +343,11 @@ class BEMSolver:
     def _near_field(self, x: np.ndarray, elems: np.ndarray,
                     phi_el: np.ndarray, q_el: np.ndarray, y: np.ndarray,
                     phi_wq: np.ndarray, q_wq: np.ndarray) -> np.ndarray:
-        """
-        Field contribution of element ``elems[i]`` at point ``x[i]``, for
-        points close to the element (see ``analytic.py``).
+        """Contribution of element ``elems[i]`` at the close point ``x[i]``.
 
-        Args:
-            x (np.ndarray): Field points, shape (K, 3).
-            elems (np.ndarray): Element indices, shape (K,).
-            phi_el, q_el (np.ndarray): Nodal element values, shape (K, 3).
-            y (np.ndarray): Standard-rule points, shape (K, Q, 3).
-            phi_wq, q_wq (np.ndarray): Weighted values there, shape (K, Q).
-
-        Returns:
-            np.ndarray: Contributions, shape (K,).
+        ``phi_el`` and ``q_el`` are the nodal values of the elements,
+        ``phi_wq`` and ``q_wq`` the weighted values at the points ``y`` of the
+        standard rule.
         """
         m = self.mesh
         n_y = m.n_hat[elems]
@@ -347,60 +361,56 @@ class BEMSolver:
                          - g * q_wq, axis=1))
 
     def get_solution_at_geometric_nodes(self,
-                                       solution_type: str = "potential"
+                                       solution_type: str = "phi"
                                        ) -> np.ndarray:
+        """Last solution at the mesh nodes.
+
+        Discontinuous elements give the mean of the DOF values at each node.
+
+        Parameters
+        ----------
+        solution_type : {"phi", "q"}, default "phi"
+            Pressure φ or its normal derivative q = ∂φ/∂n.
+
+        Returns
+        -------
+        ndarray, shape (N,)
+            Values at the mesh nodes.
+
+        Raises
+        ------
+        ValueError
+            Unknown type, or there is no solution yet.
         """
-        Get the solution mapped to geometric mesh nodes.
-
-        For continuous elements, this is identity.
-        For discontinuous elements, averages DOF values at shared vertices.
-
-        Args:
-            solution_type (str): Either "potential" or "velocity"
-
-        Returns:
-            np.ndarray: Solution at geometric nodes, shape (N,)
-        """
-        if solution_type == "potential":
+        if solution_type == "phi":
             try:
-                dof_solution = self.potential_BC
+                dof_solution = self.phi
             except AttributeError:
-                raise ValueError("No potential solution available")
-        elif solution_type == "velocity":
+                raise ValueError("No solution for phi available")
+        elif solution_type == "q":
             try:
-                dof_solution = self.velocity_BC
+                dof_solution = self.q
             except AttributeError:
-                raise ValueError("No velocity solution available")
+                raise ValueError("No solution for q available")
         else:
-            raise ValueError("solution_type must be 'potential' or 'velocity'")
+            raise ValueError("solution_type must be 'phi' or 'q'")
 
         return self.element_mesh.map_dof_to_geometric(dof_solution)
 
-    def _build_jump_matrix(self, jump_coeff: np.ndarray | None) -> np.ndarray:
-        """
-        Free-term matrix C of the CBIE. Default coefficients: 0.5 at interior
-        collocation points, the solid-angle values of the mesh at its nodes.
-        """
+    def _build_jump_matrix(self, jump_coeff: float | np.ndarray | None
+                           ) -> np.ndarray:
+        """Free-term matrix C; None selects the default coefficients."""
         if jump_coeff is None:
             jump_coeff = (0.5 if self.interior_collocation
                           else self.mesh.jump_coefficients)
         return self._free_term(jump_coeff)
 
     def _free_term(self, coeff: float | np.ndarray) -> np.ndarray:
-        """
-        Free-term matrix c(x_i) φ(x_i) at the collocation points.
+        """Free-term matrix for one coefficient, or one per matrix row.
 
-        Continuous elements collocated at the DOF nodes: diag(c).
-        Discontinuous elements and off-node collocation: diag(c) P, with P
-        the interpolation of the DOF values to the interior collocation
-        points (averaged per node for off-node collocation).
-
-        Args:
-            coeff (float | np.ndarray): Scalar or one value per collocation
-                point.
-
-        Returns:
-            np.ndarray: Matrix of shape (num_collocation, num_dofs).
+        This is diag(c) for collocation at the nodes, and diag(c) P for
+        interior collocation points, with P the interpolation of the DOF
+        values.
         """
         if self.interior_collocation:
             if not hasattr(self, "_P_interp"):

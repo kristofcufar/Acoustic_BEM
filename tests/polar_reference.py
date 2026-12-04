@@ -1,6 +1,6 @@
-"""
-Independent reference for the integrals over the element that contains x:
-polar quadrature with an analytic principal value (S and NReg).
+"""Independent reference for the integrals over the element that contains x.
+
+Polar quadrature with an analytic principal value (S and NReg).
 """
 import numpy as np
 
@@ -14,32 +14,39 @@ def polar_triangle_quad(x: np.ndarray,
                         e2: np.ndarray,
                         n_theta: int = 12,
                         n_r: int = 12) -> dict:
-    """
-    Polar quadrature on a flat triangle around an interior point x.
+    """Polar quadrature on a flat triangle around an interior point x.
 
-    The triangle is split into three sub-triangles (x, v_a, v_b), one per
-    edge. Each is parametrised by the angle θ (measured from the foot of the
-    perpendicular from x to the edge) and the radius ρ ∈ [0, R(θ)], with
-    R(θ) = h / cos θ. The area element ρ dρ dθ removes a 1/r singularity at
-    x. The angular data are returned as well, so that the Cauchy principal
-    value of 1/r² kernels can be evaluated analytically along each ray.
+    The triangle is split into three sub-triangles (x, v_a, v_b), one per edge.
+    Each is parametrised by the angle θ (measured from the foot of the
+    perpendicular from x to the edge) and the radius ρ from 0 to R(θ) = h / cos
+    θ. The area element ρ dρ dθ removes a 1/r singularity at x. The angular
+    data are returned as well, so that the Cauchy principal value of 1/r²
+    kernels can be evaluated analytically along each ray.
 
-    Args:
-        x (np.ndarray): Point inside the triangle (on its plane), shape (3,).
-        v0, e1, e2 (np.ndarray): Triangle vertex and edge vectors, shape (3,).
-        n_theta (int): Gauss points in θ per sub-triangle.
-        n_r (int): Gauss points in ρ per ray.
+    Parameters
+    ----------
+    x : ndarray, shape (3,)
+        Point inside the triangle (on its plane).
+    v0, e1, e2 : ndarray, shape (3,)
+        First vertex and edge vectors of the triangle.
+    n_theta : int, default 12
+        Gauss points in θ per sub-triangle.
+    n_r : int, default 12
+        Gauss points in ρ per ray.
 
-    Returns:
-        dict with keys
-            "y"      : (Q, 3) physical quadrature points,
-            "w"      : (Q,) weights including the Jacobian ρ,
-            "rho"    : (Q,) distance |y - x|,
-            "e_hat"  : (Q, 3) unit vector (y - x)/|y - x|,
-            "xi_eta" : (Q, 2) reference coordinates of y,
-            "theta_e": (T, 3) ray directions ê(θ) for the angular rule,
-            "theta_R": (T,) ray lengths R(θ),
-            "theta_w": (T,) angular weights (sum = 2π).
+    Returns
+    -------
+    dict of str to ndarray
+        Quadrature data::
+
+            "y"       (Q, 3)  physical quadrature points
+            "w"       (Q,)    weights including the Jacobian ρ
+            "rho"     (Q,)    distance between x and y
+            "e_hat"   (Q, 3)  unit vector from x to y
+            "xi_eta"  (Q, 2)  reference coordinates of y
+            "theta_e" (T, 3)  ray directions ê(θ) for the angular rule
+            "theta_R" (T,)    ray lengths R(θ)
+            "theta_w" (T,)    angular weights (sum 2π)
     """
     verts = np.array([v0, v0 + e1, v0 + e2])
     t_nodes, t_w = gauss_legendre_1d(n_theta)
@@ -98,15 +105,23 @@ def polar_triangle_quad(x: np.ndarray,
 
 
 def own_element_reference(k, x, v0, e1, e2, n_theta=12, n_r=12):
-    """
-    S and NReg (n_x = n_y) on the flat element that contains x.
+    """S and NReg (n_x = n_y) on the flat element that contains x.
 
-    The Maue term reduces to -∇_Γ N_j · PV ∫_T ∇_y G dS, with ∇_y G = dG/dr ê.
+    The gradient term reduces to -∇_Γ N_j · PV ∫_T ∇_y G dS, with ∇_y G = dG/dr ê.
     The 1/ρ² part is integrated analytically along each ray,
     PV ∫ = -(1/4π) ∫_θ ê(θ) ln R(θ) dθ, the bounded remainder numerically.
 
-    Returns:
-        dict[str, np.ndarray]: Operator -> local row, shape (1, 3).
+    Parameters
+    ----------
+    k : float
+        Wavenumber.
+    x, v0, e1, e2, n_theta, n_r
+        See ``polar_triangle_quad``.
+
+    Returns
+    -------
+    dict of str to ndarray, shape (1, 3)
+        Element contributions of each operator.
     """
     q = polar_triangle_quad(x, v0, e1, e2, n_theta=n_theta, n_r=n_r)
     rho, w = q["rho"], q["w"]

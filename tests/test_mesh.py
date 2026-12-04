@@ -1,4 +1,6 @@
 """Regression tests: mesh construction, units and wavenumber handling."""
+import warnings
+
 import numpy as np
 import pytest
 
@@ -45,6 +47,35 @@ def test_peripheral_body_without_bc_is_rigid():
     source = Body(V, F, None, np.ones(len(V)), frequency=100.0)
     with pytest.raises(ValueError, match="mix"):
         Mesh(source, [Body(V + 5.0, F, None, None)], Field())
+
+
+def test_duplicate_nodes_warn():
+    """Continuous elements warn on an unmerged mesh, and only there."""
+    V, F = box_mesh((0.1, 0.2, 0.3), (0.3, 0.7, 1.1), 2)
+
+    def mesh(V, F):
+        return Mesh(Body(V, F, np.ones(len(V)), None, frequency=100.0), None,
+                    Field())
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ContinuousP1Mesh(mesh(V, F))
+    unmerged = mesh(V[F].reshape(-1, 3), np.arange(F.size).reshape(-1, 3))
+    with pytest.warns(UserWarning, match=f"{F.size - len(V)} duplicate"):
+        ContinuousP1Mesh(unmerged)
+
+
+def test_solution_at_nodes():
+    """The solver stores φ and q and returns both at the mesh nodes."""
+    V, F = icosphere(1)
+    m = Mesh(Body(V, F, np.ones(len(V)), None, frequency=100.0), None, Field())
+    solver = BEMSolver(ContinuousAssembler(m,
+                                           ElementIntegratorCollocation(m.k)))
+    phi = solver.solve_direct(verbose=False)
+    assert np.array_equal(solver.phi, phi)
+    assert np.array_equal(solver.get_solution_at_geometric_nodes("phi"), phi)
+    assert np.array_equal(solver.get_solution_at_geometric_nodes("q"),
+                          m.Neumann_BC)
 
 
 def test_wavenumber_mismatch_raises():

@@ -1,2 +1,5 @@
+-r ../requirements.txt
+sphinx
 sphinx-copybutton
 sphinx-book-theme
+myst-nb
