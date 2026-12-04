@@ -9,10 +9,10 @@ import numpy as np
 import pytest
 from scipy.special import spherical_jn, spherical_yn
 
-from acoustic_BEM import (Body, Field, Mesh, ElementIntegratorCollocation,
-                          ContinuousP1Mesh, DiscontinuousP1Mesh, BEMSolver)
-from acoustic_BEM.matrix_assembly import (ContinuousAssembler,
-                                          DiscontinuousAssembler)
+from acoustic_BEM import (BEMSolver, Body, ContinuousAssembler,
+                          ContinuousP1Mesh, DiscontinuousAssembler,
+                          DiscontinuousP1Mesh, ElementIntegratorCollocation,
+                          Field, Mesh, matrix_assembly)
 
 C0 = 343.0
 FREQ = 150.0          # ka = 2.75 for a = 1 m
@@ -73,8 +73,7 @@ def setup(kind, levels, backend="numpy"):
         dof_pts = mesh.mesh_nodes
     else:
         em = DiscontinuousP1Mesh(mesh)  # default shift 0.4 (BM O(h²))
-        asm = DiscontinuousAssembler(em, integ, precompute_telles=False,
-                                     backend=backend)
+        asm = DiscontinuousAssembler(em, integ, backend=backend)
         dof_pts = em.dof_coordinates
     solver = BEMSolver(asm)
     M = solver.assemble_matrices(ops=("S", "D", "Kp", "NReg"), verbose=False)
@@ -100,17 +99,9 @@ def rel_errors(kind, levels=2, backend="numpy"):
     return errs
 
 
-def _numba_available():
-    try:
-        import numba  # noqa: F401
-    except ImportError:
-        return False
-    return True
-
-
 BACKEND_PARAMS = ["numpy",
                   pytest.param("numba", marks=pytest.mark.skipif(
-                      not _numba_available(), reason="numba not installed"))]
+                      matrix_assembly.numba is None, reason="numba not installed"))]
 
 
 @pytest.fixture(scope="module", params=BACKEND_PARAMS)
@@ -144,8 +135,7 @@ def test_discontinuous(dc_errors, n, method):
 def test_bm_convergence_rate(kind):
     """Burton-Miller (alpha = i/k) converges O(h²): the error drops by
     about 4 from level 2 to level 3 (h halves). DC with shift 0.5 and
-    continuous elements collocated at the vertices reach only ~2
-    (ACCURACY_PLAN.md, WP1 and WP2)."""
+    continuous elements collocated at the vertices reach only ~2."""
     errs = {}
     for lv in (2, 3):
         mesh, solver, M, dof_pts = setup(kind, lv, backend="auto")

@@ -1,13 +1,13 @@
 """
-Numba building blocks for collocation BEM assembly (phase 2 backend).
+Numba building blocks for collocation BEM assembly.
 
 Every function here is a 1:1 port of a NumPy routine in ``integrators.py``,
 ``quadrature.py`` or ``matrix_assembly.py``. The NumPy code stays the
 reference implementation; ``tests/test_numba_backend.py`` checks each block
 against it.
 
-numba is an optional dependency. Import this module lazily and fall back to
-the NumPy path when the import fails.
+numba is an optional dependency: ``matrix_assembly.py`` imports this module
+only if numba is installed and uses the NumPy path otherwise.
 
 Conventions:
     - Operator bitmask: S=1, D=2, Kp=4, N=8, NReg=16 (see ``OP_BITS``).
@@ -16,14 +16,16 @@ Conventions:
       Building blocks *add* to ``acc``; callers zero it.
     - Quadrature work buffers (y, w, N, Telles tmp, edge table E) are
       passed in by the caller. maue_edge_near still allocates
-      a few (3,)-sized arrays per call (candidate for tuning, step 7).
+      a few (3,)-sized arrays per call.
 """
 import math
 
 import numpy as np
 from numba import njit, prange
 
-OP_ORDER = ("S", "D", "Kp", "N", "NReg")
+from acoustic_BEM.integrators import OPERATORS as OP_ORDER
+from acoustic_BEM.quadrature import duffy_rule, gauss_legendre_1d
+
 OP_BITS = {"S": 1, "D": 2, "Kp": 4, "N": 8, "NReg": 16}
 M_S, M_D, M_KP, M_N, M_NREG = 1, 2, 4, 8, 16
 I_S, I_D, I_KP, I_N, I_NREG = 0, 1, 2, 3, 4
@@ -257,7 +259,7 @@ def bary_proj(x, v0, e1, e2):
     g12 = e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]
     g22 = e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]
     det = g11 * g22 - g12 * g12
-    if abs(det) < 1e-14:
+    if det <= 1e-14 * g11 * g22:
         return 1.0 / 3.0, 1.0 / 3.0
     r1 = b0 * e1[0] + b1 * e1[1] + b2 * e1[2]
     r2 = b0 * e2[0] + b1 * e2[1] + b2 * e2[2]
@@ -721,94 +723,6 @@ def assemble_dc_rows_par(row0, row1, mask, k, edges, X, NX, own_of, thr,
         done[row] = 1
 
 
-def pack_dc(assembler) -> dict:
-    """
-    Contiguous arrays for :func:`assemble_dc_rows` from a
-    ``DiscontinuousAssembler``. k-independent; build once and reuse.
-    """
-    from acoustic_BEM.quadrature import gauss_legendre_1d
-
-    m = assembler.mesh
-    em = assembler.element_mesh
-    R = assembler.num_collocation
-    own_of = np.arange(R, dtype=np.int64) // 3   # element containing x
-    c = np.ascontiguousarray
-    f64 = np.float64
-    tel_n, tel_w = gauss_legendre_1d(10)
-    edg_n, edg_w = gauss_legendre_1d(10)
-    if assembler.maue_edge_terms:
-        eu = dict(eu_t=c(assembler._eu_t, f64), eu_y=c(assembler._eu_y, f64),
-                  eu_c=c(assembler._eu_c, f64),
-                  eu_wL=c(assembler._eu_wL, f64),
-                  eu_s=c(assembler._eu_s, f64),
-                  edge_id=c(assembler._edge_id, np.int64),
-                  edge_sign=c(assembler._edge_sign, f64),
-                  edge_first=c(assembler._edge_first, np.int64))
-    else:
-        eu = dict(eu_t=np.zeros((0, 3)), eu_y=np.zeros((0, 1, 3)),
-                  eu_c=np.zeros((0, 1, 3)), eu_wL=np.zeros((0, 1)),
-                  eu_s=np.zeros(1), edge_id=np.zeros((0, 3), np.int64),
-                  edge_sign=np.zeros((0, 3)),
-                  edge_first=np.zeros((0, 3), np.int64))
-    return dict(
-        X=c(em.collocation_points, f64), NX=c(em.collocation_normals, f64),
-        own_of=own_of,
-        thr=c(np.broadcast_to(assembler.near_threshold * m.char_length,
-                              (m.num_elements,)), f64),
-        centroids=c(m.centroids, f64), v0=c(m.v0, f64), e1=c(m.e1, f64),
-        e2=c(m.e2, f64),
-        a2=c(np.linalg.norm(np.cross(m.e1, m.e2), axis=1), f64),
-        n_hat=c(m.n_hat, f64), grad_N=c(assembler._grad_N, f64),
-        y_reg=c(assembler._y_reg, f64), w_reg=c(assembler._w_reg_phys, f64),
-        N_reg=c(assembler.N_reg, f64),
-        tel_n=tel_n, tel_w=tel_w,
-        edg_n=edg_n, edg_w=edg_w, **eu)
-
-
-_DC_ARGS = ("X", "NX", "own_of", "thr", "centroids", "v0", "e1", "e2", "a2",
-            "n_hat", "grad_N", "y_reg", "w_reg", "N_reg", "tel_n", "tel_w",
-            "edg_n", "edg_w", "eu_t", "eu_y", "eu_c",
-            "eu_wL", "eu_s", "edge_id", "edge_sign", "edge_first")
-
-
-def assemble_dc(assembler, ops, pack=None, row0=0, row1=None,
-                out=None, parallel=True, done=None) -> dict:
-    """
-    Assemble discontinuous P1 operators with the numba row kernel.
-
-    Args:
-        assembler: ``DiscontinuousAssembler`` (geometry, k, options).
-        ops (tuple[str, ...]): Operators, subset of ``OP_ORDER``.
-        pack (dict | None): Result of :func:`pack_dc` (built if None).
-        row0, row1 (int): Row range (default: all rows).
-        out (ndarray | None): Preallocated (len(ops), R, 3*Ne) complex128.
-        parallel (bool): prange driver (default) or the serial one.
-        done (ndarray | None): (rows,) uint8 progress flags, set to 1 per
-            finished row (allocated if None).
-
-    Returns:
-        dict[str, ndarray]: Operator -> (R, 3*Ne) view into ``out``.
-    """
-    if pack is None:
-        pack = pack_dc(assembler)
-    R = assembler.num_collocation
-    row1 = R if row1 is None else row1
-    if out is None:
-        out = np.zeros((len(ops), R, assembler.num_dofs),
-                       dtype=np.complex128)
-    slot = np.full(5, -1, dtype=np.int64)
-    for i, op in enumerate(ops):
-        slot[OP_ORDER.index(op)] = i
-    if done is None:
-        done = np.zeros(R, dtype=np.uint8)
-    kernel = assemble_dc_rows_par if parallel else assemble_dc_rows
-    kernel(row0, row1, ops_to_mask(ops),
-                     float(assembler.integrator.k),
-                     bool(assembler.maue_edge_terms),
-                     *(pack[a] for a in _DC_ARGS), slot, out, done)
-    return {op: out[i] for i, op in enumerate(ops)}
-
-
 # ---------------------------------------------------------------------------
 # Continuous P1: row kernel and packed data
 # ---------------------------------------------------------------------------
@@ -926,75 +840,6 @@ def assemble_c_rows_par(row0, row1, mask, k, X, NX, conn, thr, centroids,
         done[row] = 1
 
 
-def pack_c(assembler) -> dict:
-    """
-    Contiguous arrays for :func:`assemble_c_rows` from a
-    ``ContinuousAssembler``. k-independent; build once and reuse.
-    """
-    from acoustic_BEM.quadrature import gauss_legendre_1d, duffy_rule
-
-    m = assembler.mesh
-    cache = assembler.cache
-    c = np.ascontiguousarray
-    f64 = np.float64
-    tel_n, tel_w = gauss_legendre_1d(10)
-    duffy_ref = [duffy_rule(n_leg=10, sing_vert_int=loc) for loc in range(3)]
-    return dict(
-        X=c(m.mesh_nodes, f64), NX=c(m.node_n_hat, f64),
-        conn=c(m.mesh_elements, np.int64),
-        thr=c(np.broadcast_to(assembler.near_threshold * m.char_length,
-                              (m.num_elements,)), f64),
-        centroids=c(m.centroids, f64), v0=c(m.v0, f64), e1=c(m.e1, f64),
-        e2=c(m.e2, f64),
-        a2=c(np.linalg.norm(np.cross(m.e1, m.e2), axis=1), f64),
-        n_hat=c(m.n_hat, f64), grad_N=c(assembler._grad_N, f64),
-        y_reg=c(cache._y_reg, f64), w_reg=c(cache._w_reg_phys, f64),
-        N_reg=c(cache.N_reg, f64), tel_n=tel_n, tel_w=tel_w,
-        duf_xi=c(np.stack([d[0] for d in duffy_ref]), f64),
-        duf_w=c(np.stack([d[1] for d in duffy_ref]), f64))
-
-
-_C_ARGS = ("X", "NX", "conn", "thr", "centroids", "v0", "e1", "e2", "a2",
-           "n_hat", "grad_N", "y_reg", "w_reg", "N_reg", "tel_n", "tel_w",
-           "duf_xi", "duf_w")
-
-
-def assemble_c(assembler, ops, pack=None, row0=0, row1=None,
-               out=None, parallel=True, done=None) -> dict:
-    """
-    Assemble continuous P1 operators with the numba row kernel.
-
-    Args:
-        assembler: ``ContinuousAssembler`` (geometry, k, options).
-        ops (tuple[str, ...]): Operators, subset of ``OP_ORDER``.
-        pack (dict | None): Result of :func:`pack_c` (built if None).
-        row0, row1 (int): Row range (default: all rows).
-        out (ndarray | None): Preallocated (len(ops), Nn, Nn) complex128.
-        parallel (bool): prange driver (default) or the serial one.
-        done (ndarray | None): (rows,) uint8 progress flags, set to 1 per
-            finished row (allocated if None).
-
-    Returns:
-        dict[str, ndarray]: Operator -> (Nn, Nn) view into ``out``.
-    """
-    if pack is None:
-        pack = pack_c(assembler)
-    Nn = assembler.Nn
-    row1 = Nn if row1 is None else row1
-    if out is None:
-        out = np.zeros((len(ops), Nn, Nn), dtype=np.complex128)
-    slot = np.full(5, -1, dtype=np.int64)
-    for i, op in enumerate(ops):
-        slot[OP_ORDER.index(op)] = i
-    if done is None:
-        done = np.zeros(Nn, dtype=np.uint8)
-    kernel = assemble_c_rows_par if parallel else assemble_c_rows
-    kernel(row0, row1, ops_to_mask(ops),
-                    float(assembler.integrator.k),
-                    *(pack[a] for a in _C_ARGS), slot, out, done)
-    return {op: out[i] for i, op in enumerate(ops)}
-
-
 # ---------------------------------------------------------------------------
 # Continuous P1 with off-node collocation: DC rows averaged per node
 # ---------------------------------------------------------------------------
@@ -1025,7 +870,7 @@ def _off_node_row(node, pts, ptr, conn, nops, mask, k, X, NX, own_of, thr,
 
 
 @_jit
-def assemble_off_node_rows(row0, row1, pts, ptr, conn, mask, k, X, NX, own_of,
+def assemble_off_node_rows(row0, row1, mask, k, pts, ptr, conn, X, NX, own_of,
                            thr, centroids, v0, e1, e2, a2, n_hat, grad_N,
                            y_reg, w_reg, N_reg, tel_n, tel_w,
                            edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
@@ -1054,10 +899,10 @@ def assemble_off_node_rows(row0, row1, pts, ptr, conn, mask, k, X, NX, own_of,
 
 
 @_jit_par
-def assemble_off_node_rows_par(row0, row1, pts, ptr, conn, mask, k, X, NX,
+def assemble_off_node_rows_par(row0, row1, mask, k, pts, ptr, conn, X, NX,
                                own_of, thr, centroids, v0, e1, e2, a2, n_hat,
                                grad_N, y_reg, w_reg, N_reg, tel_n, tel_w,
-                                edg_n, edg_w, eu_t, eu_y, eu_c,
+                               edg_n, edg_w, eu_t, eu_y, eu_c,
                                eu_wL, eu_s, edge_id, edge_sign, edge_first,
                                slot, out, done):
     """Parallel driver of :func:`assemble_off_node_rows`."""
@@ -1074,35 +919,130 @@ def assemble_off_node_rows_par(row0, row1, pts, ptr, conn, mask, k, X, NX,
         done[node] = 1
 
 
-def pack_off_node(assembler) -> dict:
-    """:func:`pack_dc` data plus the node -> interior point lists."""
-    conn = np.ascontiguousarray(assembler.mesh.mesh_elements, np.int64)
-    flat = conn.ravel()
-    counts = np.bincount(flat, minlength=assembler.Nn)
-    return dict(pack_dc(assembler._off_node), conn=conn,
-                pts=np.argsort(flat, kind="stable").astype(np.int64),
-                ptr=np.concatenate([[0], np.cumsum(counts)]).astype(np.int64))
+# ---------------------------------------------------------------------------
+# Packed assembler data and the Python entry point
+# ---------------------------------------------------------------------------
+
+_GEOMETRY = ("thr", "centroids", "v0", "e1", "e2", "a2", "n_hat", "grad_N",
+             "y_reg", "w_reg", "N_reg", "tel_n", "tel_w")
+_DC_ARGS = ("X", "NX", "own_of", *_GEOMETRY, "edg_n", "edg_w",
+            "eu_t", "eu_y", "eu_c", "eu_wL", "eu_s",
+            "edge_id", "edge_sign", "edge_first")
+
+# kind -> (serial driver, parallel driver, names of the packed arguments)
+_KERNELS = {
+    "dc": (assemble_dc_rows, assemble_dc_rows_par, ("edges", *_DC_ARGS)),
+    "c": (assemble_c_rows, assemble_c_rows_par,
+          ("X", "NX", "conn", *_GEOMETRY, "duf_xi", "duf_w")),
+    "off_node": (assemble_off_node_rows, assemble_off_node_rows_par,
+                 ("pts", "ptr", "conn", *_DC_ARGS)),
+}
 
 
-def assemble_off_node(assembler, ops, pack=None, row0=0, row1=None,
-                      out=None, parallel=True, done=None) -> dict:
+def _f64(a):
+    return np.ascontiguousarray(a, np.float64)
+
+
+def _i64(a):
+    return np.ascontiguousarray(a, np.int64)
+
+
+def _pack_geometry(assembler) -> dict:
+    """Element geometry and quadrature data used by all kernels."""
+    m = assembler.mesh
+    tel_n, tel_w = gauss_legendre_1d(10)
+    return dict(
+        thr=_f64(assembler.near_threshold * m.char_length),
+        centroids=_f64(m.centroids), v0=_f64(m.v0), e1=_f64(m.e1),
+        e2=_f64(m.e2), a2=_f64(m.a2), n_hat=_f64(m.n_hat),
+        grad_N=_f64(assembler._grad_N), y_reg=_f64(assembler._y_reg),
+        w_reg=_f64(assembler._w_reg), N_reg=_f64(assembler._N_reg),
+        tel_n=tel_n, tel_w=tel_w)
+
+
+def _pack_dc(assembler) -> dict:
+    em = assembler.element_mesh
+    edg_n, edg_w = gauss_legendre_1d(10)
+    if assembler.maue_edge_terms:
+        edges = dict(
+            eu_t=_f64(assembler._eu_t), eu_y=_f64(assembler._eu_y),
+            eu_c=_f64(assembler._eu_c), eu_wL=_f64(assembler._eu_wL),
+            eu_s=_f64(assembler._eu_s), edge_id=_i64(assembler._edge_id),
+            edge_sign=_f64(assembler._edge_sign),
+            edge_first=_i64(assembler._edge_first))
+    else:
+        edges = dict(
+            eu_t=np.zeros((0, 3)), eu_y=np.zeros((0, 1, 3)),
+            eu_c=np.zeros((0, 1, 3)), eu_wL=np.zeros((0, 1)),
+            eu_s=np.zeros(1), edge_id=np.zeros((0, 3), np.int64),
+            edge_sign=np.zeros((0, 3)), edge_first=np.zeros((0, 3), np.int64))
+    return dict(
+        _pack_geometry(assembler), edges=bool(assembler.maue_edge_terms),
+        X=_f64(em.collocation_points), NX=_f64(em.collocation_normals),
+        own_of=np.arange(em.num_dofs, dtype=np.int64) // 3,
+        edg_n=edg_n, edg_w=edg_w, **edges)
+
+
+def _pack_c(assembler) -> dict:
+    m = assembler.mesh
+    duffy = [duffy_rule(n_leg=10, sing_vert_int=loc) for loc in range(3)]
+    return dict(
+        _pack_geometry(assembler), X=_f64(m.mesh_nodes), NX=_f64(m.node_n_hat),
+        conn=_i64(m.mesh_elements), duf_xi=_f64([d[0] for d in duffy]),
+        duf_w=_f64([d[1] for d in duffy]))
+
+
+def _pack_off_node(assembler) -> dict:
+    """Interior-point data plus the node -> interior point lists."""
+    conn = _i64(assembler.mesh.mesh_elements)
+    counts = np.bincount(conn.ravel(), minlength=assembler.num_dofs)
+    return dict(_pack_dc(assembler._off_node), conn=conn,
+                pts=_i64(np.argsort(conn.ravel(), kind="stable")),
+                ptr=_i64(np.concatenate([[0], np.cumsum(counts)])))
+
+
+_PACKERS = {"dc": _pack_dc, "c": _pack_c, "off_node": _pack_off_node}
+
+
+def pack(assembler) -> tuple:
     """
-    Assemble continuous P1 operators with off-node collocation. Arguments
-    and return value as in :func:`assemble_c`.
+    Packed kernel arguments of an assembler, in the order the kernel of its
+    ``kind`` expects. They do not depend on k: build once and reuse.
     """
-    if pack is None:
-        pack = pack_off_node(assembler)
-    Nn = assembler.Nn
-    row1 = Nn if row1 is None else row1
+    data = _PACKERS[assembler.kind](assembler)
+    return tuple(data[name] for name in _KERNELS[assembler.kind][2])
+
+
+def assemble(assembler, ops, packed=None, row0=0, row1=None, out=None,
+             parallel=True, done=None) -> dict:
+    """
+    Assemble operators with the numba row kernel of the assembler's ``kind``.
+
+    Args:
+        assembler: ``ContinuousAssembler`` or ``DiscontinuousAssembler``.
+        ops (tuple[str, ...]): Operators, subset of ``OP_ORDER``.
+        packed (tuple | None): Result of :func:`pack` (built if None).
+        row0, row1 (int): Row range (default: all rows).
+        out (ndarray | None): Preallocated (len(ops), n, n) complex128, with
+            n the number of DOFs.
+        parallel (bool): prange driver (default) or the serial one.
+        done (ndarray | None): (n,) uint8 progress flags, set to 1 per
+            finished row (allocated if None).
+
+    Returns:
+        dict[str, ndarray]: Operator -> (n, n) view into ``out``.
+    """
+    n = assembler.num_dofs
+    if packed is None:
+        packed = pack(assembler)
     if out is None:
-        out = np.zeros((len(ops), Nn, Nn), dtype=np.complex128)
+        out = np.zeros((len(ops), n, n), dtype=np.complex128)
+    if done is None:
+        done = np.zeros(n, dtype=np.uint8)
     slot = np.full(5, -1, dtype=np.int64)
     for i, op in enumerate(ops):
         slot[OP_ORDER.index(op)] = i
-    if done is None:
-        done = np.zeros(Nn, dtype=np.uint8)
-    kernel = assemble_off_node_rows_par if parallel else assemble_off_node_rows
-    kernel(row0, row1, pack["pts"], pack["ptr"], pack["conn"],
-           ops_to_mask(ops), float(assembler.integrator.k),
-           *(pack[a] for a in _DC_ARGS), slot, out, done)
+    kernel = _KERNELS[assembler.kind][1 if parallel else 0]
+    kernel(row0, n if row1 is None else row1, ops_to_mask(ops),
+           float(assembler.integrator.k), *packed, slot, out, done)
     return {op: out[i] for i, op in enumerate(ops)}

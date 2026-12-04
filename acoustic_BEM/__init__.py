@@ -1,22 +1,16 @@
 """
 Boundary Element Method for Exterior Acoustic problems
 """
+from acoustic_BEM.elements import ContinuousP1Mesh, DiscontinuousP1Mesh
+from acoustic_BEM.geometry import Body, Field, box_mesh
+from acoustic_BEM.integrators import ElementIntegratorCollocation
+from acoustic_BEM.matrix_assembly import (ContinuousAssembler,
+                                          DiscontinuousAssembler)
+from acoustic_BEM.mesh import Mesh
+from acoustic_BEM.solve import BEMSolver
 
-__version__ = "0.0.1"
-from .geometry import Body, Field, box_mesh
-from .mesh import Mesh
-from .elements import (ContinuousP1Mesh, DiscontinuousP1Mesh)
-from .integrators import (ElementIntegratorCollocation)
-from .matrix_assembly import (CollocationAssembler)
-from .solve import BEMSolver
+__version__ = "0.1.0"
 
-from .kernels import (r_vec, G, dG_dr, 
-                          dG_dn_y, dG_dn_x, 
-                          d2G_dn_x_dn_y)
-
-__all__ = ["Mesh", "BEMSolver",
-            "CollocationAssembler", 
-            "ElementIntegratorCollocation",
-            "ContinuousP1Mesh", "DiscontinuousP1Mesh",
-            "Body", "Field", "box_mesh",]
-__version__ = "0.0.0"
+__all__ = ["BEMSolver", "Body", "ContinuousAssembler", "ContinuousP1Mesh",
+           "DiscontinuousAssembler", "DiscontinuousP1Mesh",
+           "ElementIntegratorCollocation", "Field", "Mesh", "box_mesh"]

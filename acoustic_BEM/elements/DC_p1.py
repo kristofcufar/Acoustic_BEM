@@ -1,50 +1,36 @@
 """
-Discontinuous P1 (linear) element implementation for acoustic BEM.
+Discontinuous P1 (linear) elements.
 
-Discontinuous elements have independent DOFs for each element, even if
-geometrically coincident. This is essential for handling edges, corners,
-and the Burton-Miller formulation on complex geometries.
+Each element has its own DOFs, even where they coincide geometrically. This
+helps at edges and corners and for the Burton-Miller formulation.
 """
-
 import numpy as np
-from acoustic_BEM.mesh import Mesh as BaseMesh
+
+from acoustic_BEM.mesh import Mesh
 
 
 class DiscontinuousP1Mesh:
     """
-    Discontinuous P1 element mesh.
-    
-    In discontinuous elements:
-    - Each element has 3 independent DOF nodes
-    - DOF nodes may be geometrically coincident but are algebraically independent
-    - Collocation points are placed inside elements (not at vertices)
-    - M elements × 3 nodes = 3M DOFs
-    
+    Discontinuous P1 element mesh: 3 DOFs per element at its vertices, and 3
+    collocation points in its interior. Element e owns the DOFs and the
+    collocation points 3*e, 3*e + 1 and 3*e + 2.
+
     Attributes:
-        mesh (Mesh): Underlying geometric mesh
-        num_elements (int): Number of elements (M)
-        num_dofs (int): Number of degrees of freedom (3M)
-        dof_coordinates (np.ndarray): Coordinates of DOF nodes, shape (3M, 3)
-        collocation_points (np.ndarray): Collocation points, shape (3M, 3)
-        collocation_normals (np.ndarray): Normals at collocation points, shape (3M, 3)
-        element_to_dof (np.ndarray): Maps element index to 3 DOF indices, shape (M, 3)
-        collocation_strategy (str): Strategy used for placing collocation points
+        mesh (Mesh): Underlying geometric mesh.
+        num_elements (int): Number of elements M.
+        num_dofs (int): Number of degrees of freedom (3M).
+        dof_coordinates (np.ndarray): DOF coordinates, shape (3M, 3).
+        collocation_points (np.ndarray): Collocation points, shape (3M, 3).
+        collocation_normals (np.ndarray): Element normals there, (3M, 3).
+        element_to_dof (np.ndarray): DOF indices of each element, (M, 3).
     """
-    
-    def __init__(self, 
-                 base_mesh: BaseMesh,
-                 collocation_strategy: str = "interior_shifted",
-                 shift_factor: float = 0.4):
+
+    def __init__(self, base_mesh: Mesh, shift_factor: float = 0.4):
         """
-        Initialize discontinuous P1 mesh.
-        
         Args:
-            base_mesh (Mesh): Your existing Mesh object with geometric properties
-            collocation_strategy (str): Strategy for collocation point placement.
-                Only "interior_shifted" is supported: three collocation points
-                per element, shifted from the vertices toward the centroid.
-            shift_factor (float): For "interior_shifted", how far to shift
-                collocation points toward centroid (0.0 = at vertex, 
+            base_mesh (Mesh): Geometric mesh.
+            shift_factor (float): How far the collocation points are shifted
+                from the vertices toward the centroid (0.0 = at vertex,
                 1.0 = at centroid). The collocation point of vertex j has
                 barycentric coordinate 1 - 2α/3 for j and α/3 for the others.
                 Default 0.4 makes Burton-Miller converge O(h²) on the
@@ -54,110 +40,30 @@ class DiscontinuousP1Mesh:
                 2003) the hypersingular rows leave an O(h) error and BM
                 converges only O(h). The optimum is sharp: 0.35 and 0.45
                 are already O(h) again. The direct CBIE is O(h²) for any
-                shift. See ACCURACY_PLAN.md, WP1.
+                shift.
         """
         self.mesh = base_mesh
+        self.shift_factor = shift_factor
         self.num_elements = base_mesh.num_elements
         self.num_dofs = 3 * self.num_elements
-        self.collocation_strategy = collocation_strategy
-        self.shift_factor = shift_factor
-        
-        # Build DOF structure
-        self._build_dof_nodes()
-        self._build_element_to_dof_mapping()
-        self._build_collocation_points()
-        
-        # Store element type identifier
-        self.element_type = "discontinuous_p1"
-        
-    def _build_dof_nodes(self):
+        self.element_to_dof = np.arange(self.num_dofs).reshape(-1, 3)
+
+        vertices = base_mesh.mesh_nodes[base_mesh.mesh_elements]   # (M, 3, 3)
+        self.dof_coordinates = vertices.reshape(-1, 3)
+        self.collocation_points = (
+            (1.0 - shift_factor) * vertices
+            + shift_factor * base_mesh.centroids[:, None, :]).reshape(-1, 3)
+        self.collocation_normals = np.repeat(base_mesh.n_hat, 3, axis=0)
+
+    def collocation_shape_functions(self) -> np.ndarray:
         """
-        Create independent DOF nodes for each element.
-        
-        Each element gets its own 3 DOF nodes at the geometric vertices.
-        DOF nodes for different elements are algebraically independent even
-        if geometrically coincident.
-        """
-        # For each element, replicate its 3 vertex coordinates
-        # Result: (M, 3, 3) -> (3M, 3)
-        dof_coords = []
-        
-        for elem_idx in range(self.num_elements):
-            conn = self.mesh.mesh_elements[elem_idx]
-            v0 = self.mesh.mesh_nodes[conn[0]]
-            v1 = self.mesh.mesh_nodes[conn[1]]
-            v2 = self.mesh.mesh_nodes[conn[2]]
-            
-            dof_coords.append(v0)
-            dof_coords.append(v1)
-            dof_coords.append(v2)
-            
-        self.dof_coordinates = np.array(dof_coords)
-        
-    def _build_element_to_dof_mapping(self):
-        """
-        Build mapping from element index to its 3 DOF indices.
-        
-        Element e has DOFs [3*e, 3*e+1, 3*e+2]
-        """
-        self.element_to_dof = np.arange(self.num_dofs).reshape(
-            self.num_elements, 3
-        )
-        
-    def _build_collocation_points(self):
-        """
-        Build collocation points based on selected strategy.
-        """
-        if self.collocation_strategy != "interior_shifted":
-            raise ValueError(f"Unknown collocation strategy: "
-                             f"{self.collocation_strategy!r}. Only "
-                             f"'interior_shifted' is supported.")
-        self._build_interior_shifted_collocation()
-            
-    def _build_interior_shifted_collocation(self):
-        """
-        Place collocation points inside elements by shifting from vertices
-        toward centroid.
-        
-        For each vertex j of element e:
-            x_coll = (1 - α) * x_vertex + α * x_centroid
-        
-        where α = shift_factor (default 0.4; 0.5 gives the Gauss points
-        (2/3, 1/6, 1/6))
-        
-        This avoids singularities at geometric corners while maintaining
-        a square 3M × 3M system.
-        """
-        alpha = self.shift_factor
-        coll_points = []
-        coll_normals = []
-        
-        for elem_idx in range(self.num_elements):
-            centroid = self.mesh.centroids[elem_idx]
-            elem_normal = self.mesh.n_hat[elem_idx]
-            conn = self.mesh.mesh_elements[elem_idx]
-            
-            for local_node in range(3):
-                vertex = self.mesh.mesh_nodes[conn[local_node]]
-                
-                # Shift toward centroid
-                coll_pt = (1.0 - alpha) * vertex + alpha * centroid
-                coll_points.append(coll_pt)
-                
-                # Use element normal (could also use vertex normal)
-                coll_normals.append(elem_normal)
-                
-        self.collocation_points = np.array(coll_points)
-        self.collocation_normals = np.array(coll_normals)
-        
-    def collocation_owner(self) -> np.ndarray:
-        """
-        Element that contains each collocation point.
+        P1 shape functions at the collocation points of an element.
 
         Returns:
-            np.ndarray: Element index per collocation point.
+            np.ndarray: N_j(x_i), shape (3, 3), the same for all elements.
         """
-        return np.arange(self.get_num_collocation_points()) // 3
+        return ((1.0 - self.shift_factor) * np.eye(3)
+                + self.shift_factor / 3.0)
 
     def collocation_interpolation_matrix(self) -> np.ndarray:
         """
@@ -168,155 +74,49 @@ class DiscontinuousP1Mesh:
         this interpolated value, not the vertex DOF.
 
         Returns:
-            np.ndarray: Dense matrix P, shape (num_collocation, num_dofs).
+            np.ndarray: Dense matrix P, shape (3M, 3M).
         """
-        m = self.mesh
-        owner = self.collocation_owner()
-        x = self.collocation_points
-        v0, e1, e2 = m.v0[owner], m.e1[owner], m.e2[owner]
-        b = x - v0
-        g11 = np.einsum("ki,ki->k", e1, e1)
-        g12 = np.einsum("ki,ki->k", e1, e2)
-        g22 = np.einsum("ki,ki->k", e2, e2)
-        det = g11 * g22 - g12 * g12
-        r1 = np.einsum("ki,ki->k", b, e1)
-        r2 = np.einsum("ki,ki->k", b, e2)
-        xi = (g22 * r1 - g12 * r2) / det
-        eta = (-g12 * r1 + g11 * r2) / det
-        N = np.stack([1.0 - xi - eta, xi, eta], axis=1)
-        P = np.zeros((len(owner), self.num_dofs))
-        rows = np.repeat(np.arange(len(owner)), 3)
-        cols = self.element_to_dof[owner].ravel()
-        P[rows, cols] = N.ravel()
+        P = np.zeros((self.num_dofs, self.num_dofs))
+        dofs = self.element_to_dof
+        P[dofs[:, :, None], dofs[:, None, :]] = \
+            self.collocation_shape_functions()
         return P
 
-    def get_dof_in_element(self, elem_idx: int) -> np.ndarray:
-        """
-        Get DOF indices for a given element.
-        
-        Args:
-            elem_idx (int): Element index
-            
-        Returns:
-            np.ndarray: Array of 3 DOF indices [3*e, 3*e+1, 3*e+2]
-        """
-        return self.element_to_dof[elem_idx]
-    
-    def get_collocation_point(self,
-                              dof_idx: int) -> tuple[np.ndarray, np.ndarray]:
-        """
-        Get collocation point and normal.
-
-        Args:
-            dof_idx (int): DOF index.
-
-        Returns:
-            tuple: (position, normal) both shape (3,)
-        """
-        return (self.collocation_points[dof_idx],
-                self.collocation_normals[dof_idx])
-    
     def map_bc_from_geometric(self, geometric_bc: np.ndarray) -> np.ndarray:
         """
-        Map boundary conditions from geometric nodes to DOFs.
-        
-        Strategy: For each element, assign the BC values from its geometric
-        vertices to its DOF nodes.
-        
+        Nodal values -> DOF values: each DOF takes the value of its vertex.
+
         Args:
-            geometric_bc (np.ndarray): BC values at geometric nodes, shape (N,)
-            
+            geometric_bc (np.ndarray): Values at the mesh nodes, shape (N,).
+
         Returns:
-            np.ndarray: BC values at DOF nodes, shape (3M,)
+            np.ndarray: Values at the DOFs, shape (3M,).
         """
         if geometric_bc.shape[0] != self.mesh.num_nodes:
-            raise ValueError(
-                f"BC array size {geometric_bc.shape[0]} does not match "
-                f"num_geometric_nodes {self.mesh.num_nodes}"
-            )
-            
-        dof_bc = np.zeros(self.num_dofs, dtype=geometric_bc.dtype)
-        
-        for elem_idx in range(self.num_elements):
-            conn = self.mesh.mesh_elements[elem_idx]
-            dof_indices = self.get_dof_in_element(elem_idx)
-            
-            # Copy BC values from geometric vertices to DOF nodes
-            dof_bc[dof_indices[0]] = geometric_bc[conn[0]]
-            dof_bc[dof_indices[1]] = geometric_bc[conn[1]]
-            dof_bc[dof_indices[2]] = geometric_bc[conn[2]]
-            
-        return dof_bc
-    
+            raise ValueError(f"BC array size {geometric_bc.shape[0]} does not "
+                             f"match num_nodes {self.mesh.num_nodes}")
+        return geometric_bc[self.mesh.mesh_elements.ravel()]
+
     def map_dof_to_geometric(self, dof_solution: np.ndarray) -> np.ndarray:
         """
-        Map DOF solution back to geometric nodes (averaging at shared vertices).
-        
-        Since multiple DOFs may correspond to the same geometric vertex,
-        we average their values.
-        
+        DOF values -> nodal values: mean over the DOFs at each vertex.
+
         Args:
-            dof_solution (np.ndarray): Solution at DOF nodes, shape (3M,)
-            
+            dof_solution (np.ndarray): Values at the DOFs, shape (3M,).
+
         Returns:
-            np.ndarray: Solution at geometric nodes, shape (N,)
+            np.ndarray: Values at the mesh nodes, shape (N,).
         """
         if dof_solution.shape[0] != self.num_dofs:
-            raise ValueError(
-                f"Solution array size {dof_solution.shape[0]} does not match "
-                f"num_dofs {self.num_dofs}"
-            )
-            
-        geometric_solution = np.zeros(self.mesh.num_nodes, 
-                                      dtype=dof_solution.dtype)
-        geometric_counts = np.zeros(self.mesh.num_nodes, dtype=int)
-        
-        for elem_idx in range(self.num_elements):
-            conn = self.mesh.mesh_elements[elem_idx]
-            dof_indices = self.get_dof_in_element(elem_idx)
-            
-            # Accumulate DOF values at geometric nodes
-            for local_node, global_node in enumerate(conn):
-                geometric_solution[global_node] += dof_solution[
-                    dof_indices[local_node]
-                ]
-                geometric_counts[global_node] += 1
-                
-        # Average where multiple DOFs map to same geometric node
-        mask = geometric_counts > 0
-        geometric_solution[mask] /= geometric_counts[mask]
-        
-        return geometric_solution
-    
-    def get_element_properties(self) -> dict:
-        """
-        Get dictionary of element geometric properties.
-        
-        Returns:
-            dict: Contains v0, e1, e2, n_hat, centroids, areas, a2
-        """
-        return {
-            'v0': self.mesh.v0,
-            'e1': self.mesh.e1,
-            'e2': self.mesh.e2,
-            'n_hat': self.mesh.n_hat,
-            'centroids': self.mesh.centroids,
-            'areas': self.mesh.areas,
-            'a2': self.mesh.a2,
-            'char_length': self.mesh.char_length,
-        }
-    
-    def get_num_collocation_points(self) -> int:
-        """
-        Get number of collocation points (equal to num_dofs).
-        
-        Returns:
-            int: Number of collocation points
-        """
-        return self.collocation_points.shape[0]
-    
+            raise ValueError(f"Solution array size {dof_solution.shape[0]} "
+                             f"does not match num_dofs {self.num_dofs}")
+        conn = self.mesh.mesh_elements.ravel()
+        total = np.zeros(self.mesh.num_nodes, dtype=dof_solution.dtype)
+        np.add.at(total, conn, dof_solution)
+        counts = np.bincount(conn, minlength=self.mesh.num_nodes)
+        return total / np.maximum(counts, 1)
+
     def __repr__(self) -> str:
         return (f"DiscontinuousP1Mesh(num_elements={self.num_elements}, "
-                f"num_geometric_nodes={self.mesh.num_nodes}, "
                 f"num_dofs={self.num_dofs}, "
-                f"strategy='{self.collocation_strategy}')")
+                f"shift_factor={self.shift_factor})")

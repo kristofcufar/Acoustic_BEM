@@ -20,10 +20,10 @@ sys.path.insert(0, os.path.abspath('../..'))
 
 # -- Project information -----------------------------------------------------
 
-project = 'SDyPy project template'
-copyright = '2021, Janko Slavič, Domen Gorjup, Klemen Zaletelj'
-author = 'Janko Slavič, Domen Gorjup, Klemen Zaletelj'
-one_line_description = 'A template for SDyPy projects.'
+project = 'Acoustic_BEM'
+copyright = '2026, Krištof Čufar'
+author = 'Krištof Čufar'
+one_line_description = 'Boundary element method for exterior acoustic problems.'
 
 # The short X.Y version
 version = '0.1'
@@ -81,7 +81,7 @@ master_doc = 'index'
 #
 # This is also used if you do content translation via gettext catalogs.
 # Usually you set "language" from the command line for these cases.
-language = "English"
+language = "en"
 
 # List of patterns, relative to source directory, that match files and
 # directories to ignore when looking for source files.
@@ -124,13 +124,13 @@ html_static_path = ['_static']
 # -- Options for HTMLHelp output ---------------------------------------------
 
 # Output file base name for HTML help builder.
-# htmlhelp_basename = 'sdypy_template_project_doc'
+# htmlhelp_basename = 'acoustic_BEM_doc'
 htmlhelp_basename = project.lower().replace(' ', '_') + '_doc'
 
 html_theme_options = {
     "repository_branch": "master",
     "navigation_with_keys": True,
-    "repository_url": "https://github.com/sdypy/sdypy_template_project",
+    "repository_url": "https://github.com/kristofcufar/Acoustic_BEM",
     "use_repository_button": True,
 }
 
@@ -159,8 +159,8 @@ latex_elements = {
 #  author, documentclass [howto, manual, or own class]).
 
 # latex_documents = [
-    # (master_doc, 'sdypy_template_project.tex', 'SDyPy project template project Documentation',
-    #  'Janko Slavič, Domen Gorjup, Klemen Zaletelj', 'manual'),
+    # (master_doc, 'acoustic_BEM.tex', 'Acoustic_BEM Documentation',
+    #  'Krištof Čufar', 'manual'),
 # ]
 latex_documents = [
     (
@@ -179,7 +179,7 @@ latex_documents = [
 # (source start file, name, description, authors, manual section).
 
 # man_pages = [
-#     (master_doc, 'sdypy_template_project', 'SDyPy project template Documentation',
+#     (master_doc, 'acoustic_BEM', 'Acoustic_BEM Documentation',
 #      [author], 1)
 # ]
 man_pages = [
@@ -200,8 +200,8 @@ man_pages = [
 #  dir menu entry, description, category)
 
 # texinfo_documents = [
-#     (master_doc, 'SDyPy project template', 'SDyPy project template Documentation',
-#      author, 'SDyPy project template', 'One line description of project.',
+#     (master_doc, 'Acoustic_BEM', 'Acoustic_BEM Documentation',
+#      author, 'Acoustic_BEM', 'One line description of project.',
 #      'Miscellaneous'),
 # ]
 texinfo_documents = [

@@ -1,6 +1,10 @@
 # Package requirements for developers
 -r requirements.txt
 numba>=0.60
+scipy>=1.2.0
+matplotlib>=3.0.0
+pyvista[jupyter]
+trame
 sphinx
 twine
 wheel

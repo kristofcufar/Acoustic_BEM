@@ -16,11 +16,7 @@ requires-python = ">=3.10"
 # Dependency management (these must be installed for the package to work)
 dependencies = [
     "numpy>=1.11.0",
-    "scipy>=1.2.0",
-    "matplotlib>=3.0.0",
-    "pyMRAW>=0.2.0",
     "tqdm>=4.25.0",
-    "pyvista[jupyter]"
 ]
 
 classifiers = [
@@ -36,13 +32,20 @@ classifiers = [
 fast = [
     "numba>=0.60",
 ]
+# Notebooks
+demo = [
+    "scipy>=1.2.0",
+    "matplotlib>=3.0.0",
+    "pyvista[jupyter]",
+]
 dev = [
+    "scipy>=1.2.0",
     "sphinx",
     "twine",
     "wheel",
     "pytest",
     "build",
-    "sphinx-rtd-theme",
+    "sphinx-book-theme",
     "sphinx-copybutton>=0.5.2",
 ]
 

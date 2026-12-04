@@ -1,15 +1,13 @@
 import numpy as np
+from tqdm.auto import tqdm
 
-from acoustic_BEM.kernels import (G, dG_dn_y, 
-                                  dG_dr, r_vec)
-from acoustic_BEM.quadrature import (standard_triangle_quad, 
-                               map_to_physical_triangle_batch,
-                               shape_functions_P1)
 from acoustic_BEM.analytic import green_remainder, singular_part
-from acoustic_BEM.matrix_assembly import ContinuousAssembler, DiscontinuousAssembler
-from acoustic_BEM.elements import ContinuousP1Mesh, DiscontinuousP1Mesh
-
-from tqdm.notebook import tqdm
+from acoustic_BEM.kernels import G, dG_dn_y, dG_dr, r_vec
+from acoustic_BEM.matrix_assembly import (ContinuousAssembler,
+                                          DiscontinuousAssembler)
+from acoustic_BEM.quadrature import (map_to_physical_triangle_batch,
+                                     shape_functions_P1,
+                                     standard_triangle_quad)
 
 
 class BEMSolver:
@@ -21,37 +19,28 @@ class BEMSolver:
     element formulations.
 
     Attributes:
-        assembler (ContinuousAssembler | DiscontinuousAssembler): Assembler 
+        assembler (ContinuousAssembler | DiscontinuousAssembler): Assembler
             object for building matrices.
-        element_type (str): Type of elements ("continuous_p1" or 
-            "discontinuous_p1")
+        interior_collocation (bool): True if the collocation points lie
+            inside the elements.
     """
 
     def __init__(self, assembler: ContinuousAssembler | DiscontinuousAssembler):
         """Initialize the solver.
 
         Args:
-            assembler (ContinuousAssembler | DiscontinuousAssembler): 
-                Collocation assembler for either continuous or discontinuous 
+            assembler (ContinuousAssembler | DiscontinuousAssembler):
+                Collocation assembler for either continuous or discontinuous
                 elements.
         """
         self.assembler = assembler
         self.element_mesh = assembler.element_mesh
         self.mesh = assembler.mesh
-        
-        # Detect element type
-        if isinstance(assembler, DiscontinuousAssembler):
-            self.element_type = "discontinuous_p1"
-            self.is_discontinuous = True
-        else:
-            self.element_type = "continuous_p1"
-            self.is_discontinuous = False
-        # Collocation points inside flat elements (not at the DOF nodes)
-        self.interior_collocation = (
-            self.is_discontinuous
-            or self.element_mesh.collocation == "off_node")
 
-    def assemble_matrices(self, 
+        # Collocation points inside flat elements (not at the DOF nodes)
+        self.interior_collocation = assembler.kind != "c"
+
+    def assemble_matrices(self,
                           ops: tuple[str, ...] = ("S","D","Kp","N", "NReg"),
                           verbose: bool = True,
                           ) -> dict[str, np.ndarray]:
@@ -76,18 +65,18 @@ class BEMSolver:
         Solve equation:
 
             (D - C) φ = S q
-        
+
         for the unknown boundary quantity. For exterior problems:
 
         - bc_type="Dirichlet": given φ on Γ, solve for q = ∂φ/∂n on Γ
         - bc_type="Neumann": given q = ∂φ/∂n on Γ, solve for φ on Γ
 
         Args:
-            matrices (dict[str, np.ndarray] | None): Pre-assembled operator 
+            matrices (dict[str, np.ndarray] | None): Pre-assembled operator
                 matrices {"S","D"}. If None, assembles them.
             jump_coeff (np.ndarray | None): Jump coefficients at collocation
-                points. If None, uses mesh's jump_coefficients or defaults 
-                to 0.5.
+                points. None uses the mesh's jump_coefficients at nodes and
+                0.5 at interior points.
             verbose (bool): Show progress information.
 
         Returns:
@@ -97,48 +86,9 @@ class BEMSolver:
         if matrices is None:
             matrices = self.assemble_matrices(ops=("S","D"), verbose=verbose)
 
-        # Determine boundary condition type
-        if self.mesh.Dirichlet_BC is not None:
-            bc_type = "Dirichlet"
-            bc_values_geom = self.mesh.Dirichlet_BC
-        elif self.mesh.Neumann_BC is not None:
-            bc_type = "Neumann"
-            bc_values_geom = self.mesh.Neumann_BC
-        else:
-            raise ValueError("No boundary condition values provided.")
-        
-        # Map BC to DOF structure
-        bc_values = self._map_bc_to_dofs(bc_values_geom)
-            
-        S = matrices["S"]
-        D = matrices["D"]
-
-        # Build jump coefficient matrix
         C = self._build_jump_matrix(jump_coeff)
+        return self._solve(matrices["D"] - C, matrices["S"])
 
-        # Solve system
-        if bc_type == "Neumann":
-            q = bc_values
-            A_sys = D - C
-            rhs = S @ q
-            
-            sol = np.linalg.solve(A_sys, rhs)
-                
-            self.potential_BC = sol
-            self.velocity_BC = bc_values
-            return sol
-
-        if bc_type == "Dirichlet":            
-            phi = bc_values
-            A_sys = S
-            rhs = (D - C) @ phi
-            
-            sol = np.linalg.solve(A_sys, rhs)
-                
-            self.velocity_BC = sol
-            self.potential_BC = bc_values
-            return sol
-    
     def solve_burton_miller(self,
                             matrices: dict[str, np.ndarray] | None = None,
                             jump_coeff: np.ndarray | None = None,
@@ -175,11 +125,11 @@ class BEMSolver:
         - bc_type="Dirichlet": given φ on Γ, solve for q = ∂φ/∂n on Γ
 
         Args:
-            matrices (dict[str, np.ndarray] | None): Pre-assembled operator 
+            matrices (dict[str, np.ndarray] | None): Pre-assembled operator
                 matrices {"S","D","Kp","NReg"}. If None, assembles them.
             jump_coeff (np.ndarray | None): Jump coefficients at collocation
-                points. If None, uses mesh's jump_coefficients or defaults 
-                to 0.5.
+                points. None uses the mesh's jump_coefficients at nodes and
+                0.5 at interior points.
             alpha (complex | str): Coupling parameter α, or "regularized"
                 (default; closed meshes only).
             verbose (bool): Show progress information.
@@ -187,7 +137,7 @@ class BEMSolver:
                 Defaults to 0.5.
 
         Returns:
-            np.ndarray: Solution vector (φ for Neumann input, 
+            np.ndarray: Solution vector (φ for Neumann input,
                 or q for Dirichlet input).
         """
         if isinstance(alpha, str):
@@ -197,55 +147,32 @@ class BEMSolver:
             alpha = self.regularized_alpha()
 
         if matrices is None:
-            matrices = self.assemble_matrices(ops=("S","D","Kp","NReg"), 
+            matrices = self.assemble_matrices(ops=("S","D","Kp","NReg"),
                                              verbose=verbose)
 
-        # Determine boundary condition type
-        if self.mesh.Dirichlet_BC is not None:
-            bc_type = "Dirichlet"
-            bc_values_geom = self.mesh.Dirichlet_BC
-        elif self.mesh.Neumann_BC is not None:
-            bc_type = "Neumann"
-            bc_values_geom = self.mesh.Neumann_BC
-        else:
-            raise ValueError("No boundary condition values provided.")
-
-        # Map BC to DOF structure
-        bc_values = self._map_bc_to_dofs(bc_values_geom)
-
-        S = matrices["S"]
-        D = matrices["D"]
-        Kp = matrices["Kp"]
-        N  = matrices["NReg"]  # Use regularized hypersingular
-
-        # Build jump coefficient matrices (CBIE and HBIE)
         C = self._build_jump_matrix(jump_coeff)
         Ch = self._free_term(hbie_jump)
+        return self._solve(matrices["D"] - C + alpha * matrices["NReg"],
+                           matrices["S"] + alpha * (Ch + matrices["Kp"]))
 
-        if bc_type == "Neumann":
-            q = bc_values.astype(complex, copy=False)
-            A_sys = (D - C) + alpha * N
-            rhs = (S + alpha * (Ch + Kp)) @ q
-            
-            phi = np.linalg.solve(A_sys, rhs)
-                
-            self.potential_BC = phi
-            self.velocity_BC = bc_values
-            return phi
+    def _solve(self, A_phi: np.ndarray, A_q: np.ndarray) -> np.ndarray:
+        """
+        Solve A_phi φ = A_q q for the quantity that is not prescribed on the
+        mesh. Stores both as ``potential_BC`` (φ) and ``velocity_BC`` (q).
+        """
+        to_dofs = self.element_mesh.map_bc_from_geometric
+        if self.mesh.Dirichlet_BC is not None:
+            phi = to_dofs(self.mesh.Dirichlet_BC)
+            solution = q = np.linalg.solve(A_q, A_phi @ phi)
+        elif self.mesh.Neumann_BC is not None:
+            q = to_dofs(self.mesh.Neumann_BC)
+            solution = phi = np.linalg.solve(A_phi, A_q @ q)
+        else:
+            raise ValueError("No boundary condition values provided.")
+        self.potential_BC = phi
+        self.velocity_BC = q
+        return solution
 
-        if bc_type == "Dirichlet":
-            phi = bc_values.astype(complex, copy=False)
-            A_sys = S + alpha * (Ch + Kp)
-            rhs = (D - C + alpha * N) @ phi
-            
-            q = np.linalg.solve(A_sys, rhs)
-                
-            self.velocity_BC = q
-            self.potential_BC = bc_values
-            return q
-
-        raise ValueError("bc_type must be 'Dirichlet' or 'Neumann'")
-    
     def regularized_alpha(self) -> complex:
         """
         Burton-Miller coupling α = ik / (k² + μ) (Langrenne et al., 2015).
@@ -424,13 +351,13 @@ class BEMSolver:
                                        ) -> np.ndarray:
         """
         Get the solution mapped to geometric mesh nodes.
-        
+
         For continuous elements, this is identity.
         For discontinuous elements, averages DOF values at shared vertices.
-        
+
         Args:
             solution_type (str): Either "potential" or "velocity"
-            
+
         Returns:
             np.ndarray: Solution at geometric nodes, shape (N,)
         """
@@ -446,61 +373,18 @@ class BEMSolver:
                 raise ValueError("No velocity solution available")
         else:
             raise ValueError("solution_type must be 'potential' or 'velocity'")
-            
-        if self.is_discontinuous:
-            return self.element_mesh.map_dof_to_geometric(dof_solution)
-        else:
-            return dof_solution.copy()
-    
-    def _map_bc_to_dofs(self, bc_geom: np.ndarray) -> np.ndarray:
-        """
-        Map boundary conditions from geometric nodes to DOF structure.
-        
-        Args:
-            bc_geom (np.ndarray): BC at geometric nodes, shape (N,)
-            
-        Returns:
-            np.ndarray: BC at DOF nodes, shape (num_dofs,)
-        """
-        if self.is_discontinuous:
-            return self.element_mesh.map_bc_from_geometric(bc_geom)
-        else:
-            return bc_geom.copy()
-    
+
+        return self.element_mesh.map_dof_to_geometric(dof_solution)
+
     def _build_jump_matrix(self, jump_coeff: np.ndarray | None) -> np.ndarray:
         """
-        Build the jump coefficient matrix C.
-        
-        For continuous elements, can use solid angle computation.
-        For discontinuous elements, typically use 0.5 (smooth closed surface).
-        
-        Args:
-            jump_coeff (np.ndarray | None): Custom jump coefficients, or None
-                to use defaults.
-                
-        Returns:
-            np.ndarray: Matrix C, shape (num_collocation, num_dofs). For
-            discontinuous elements C = diag(c) P, where P interpolates the
-            DOF values to the collocation points.
+        Free-term matrix C of the CBIE. Default coefficients: 0.5 at interior
+        collocation points, the solid-angle values of the mesh at its nodes.
         """
-        num_dofs = self.element_mesh.num_dofs
-
-        if jump_coeff is not None:
-            return self._free_term(np.asarray(jump_coeff))
-
-        # Use defaults
-        if self.interior_collocation:
-            # Collocation points are interior to flat elements: c = 0.5
-            return self._free_term(0.5)
-        else:
-            # For continuous elements, try to use solid angle computation
-            try:
-                # Map geometric node jump coefficients to DOFs
-                jump_geom = self.mesh.jump_coefficients
-                return np.diag(self._map_bc_to_dofs(jump_geom))
-            except AttributeError:
-                # Fallback to 0.5 if not available
-                return 0.5 * np.eye(num_dofs, dtype=complex)
+        if jump_coeff is None:
+            jump_coeff = (0.5 if self.interior_collocation
+                          else self.mesh.jump_coefficients)
+        return self._free_term(jump_coeff)
 
     def _free_term(self, coeff: float | np.ndarray) -> np.ndarray:
         """
@@ -534,6 +418,6 @@ class BEMSolver:
         return np.diag(np.broadcast_to(c, (num_dofs,)))
 
     def __repr__(self) -> str:
-        return (f"BEMSolver(element_type='{self.element_type}', "
+        return (f"BEMSolver(kind='{self.assembler.kind}', "
                 f"num_elements={self.mesh.num_elements}, "
                 f"num_dofs={self.element_mesh.num_dofs})")
