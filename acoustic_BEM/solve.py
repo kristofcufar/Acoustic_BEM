@@ -41,14 +41,14 @@ class BEMSolver:
         self.interior_collocation = assembler.kind != "c"
 
     def assemble_matrices(self,
-                          ops: tuple[str, ...] = ("S","D","Kp","N", "NReg"),
+                          ops: tuple[str, ...] = ("S","D","Kp","NReg"),
                           verbose: bool = True,
                           ) -> dict[str, np.ndarray]:
         """
         Assemble selected operator matrices.
 
         Args:
-            ops (tuple[str, ...]): Any subset of {"S","D","Kp","N", "NReg"}.
+            ops (tuple[str, ...]): Any subset of {"S","D","Kp","NReg"}.
             verbose (bool): Show progress bars if True.
 
         Returns:

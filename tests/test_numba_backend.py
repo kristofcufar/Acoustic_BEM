@@ -15,10 +15,7 @@ from acoustic_BEM import (Body, Field, Mesh, box_mesh,            # noqa: E402
                           DiscontinuousAssembler, DiscontinuousP1Mesh)
 from acoustic_BEM.integrators import (ElementIntegratorCollocation,  # noqa: E402
                                       p1_gradients)
-from acoustic_BEM.quadrature import (barycentric_projection_batch,  # noqa: E402
-                                     telles_rule_batch,
-                                     _telles_cubic_batch,
-                                     map_to_physical_batch_rules,
+from acoustic_BEM.quadrature import (map_to_physical_batch_rules,  # noqa: E402
                                      map_to_physical_triangle_batch,
                                      standard_triangle_quad,
                                      shape_functions_P1,
@@ -62,8 +59,8 @@ def acc_to_dict(acc, ops):
 
 def test_ops_to_mask():
     assert nb.ops_to_mask(("S",)) == 1
-    assert nb.ops_to_mask(("S", "D", "Kp", "N", "NReg")) == 31
-    assert nb.ops_to_mask(("Kp", "NReg")) == 20
+    assert nb.ops_to_mask(("S", "D", "Kp", "NReg")) == 15
+    assert nb.ops_to_mask(("Kp", "NReg")) == 12
 
 
 @pytest.mark.parametrize("dist", [3.0, 0.15, 0.02])
@@ -84,7 +81,7 @@ def test_element_ops_regular_rule(dist):
         nx = unit(np.array([0.1, 0.9, -0.4]))
         ref = integ.fused_block(nb.OP_ORDER, x, nx, y[i:i + 1], w[i:i + 1],
                                 Nq, n_hat[i:i + 1], grad_N[i:i + 1])
-        acc = np.zeros((5, 3), np.complex128)
+        acc = np.zeros((4, 3), np.complex128)
         nb.element_ops(MASK_ALL, K, x, nx, y[i], w[i], Nq, n_hat[i],
                        grad_N[i], acc)
         for op in nb.OP_ORDER:
@@ -100,11 +97,11 @@ def test_element_ops_mask_subset():
     Nq = shape_functions_P1(xi)
     y = v0[0] + xi[:, 0, None] * e1[0] + xi[:, 1, None] * e2[0]
     w = wr * np.linalg.norm(np.cross(e1[0], e2[0]))
-    acc = np.zeros((5, 3), np.complex128)
+    acc = np.zeros((4, 3), np.complex128)
     nb.element_ops(nb.ops_to_mask(("D", "NReg")), K, np.ones(3), n_hat[0],
                    y, w, Nq, n_hat[0], grad_N[0], acc)
-    assert np.all(acc[[0, 2, 3]] == 0)
-    assert np.all(acc[[1, 4]] != 0)
+    assert np.all(acc[[0, 2]] == 0)
+    assert np.all(acc[[1, 3]] != 0)
 
 
 def test_element_ops_r_zero_guard():
@@ -121,7 +118,7 @@ def test_element_ops_r_zero_guard():
     ops = ("S", "D", "Kp", "NReg")
     ref = integ.fused_block(ops, x, nx, y[None], w[None], Nq, n_hat,
                             grad_N)
-    acc = np.zeros((5, 3), np.complex128)
+    acc = np.zeros((4, 3), np.complex128)
     nb.element_ops(nb.ops_to_mask(ops), K, x, nx, y, w, Nq, n_hat[0],
                    grad_N[0], acc)
     # x lies in the element plane, so D and Kp are round-off noise (~1e-17):
@@ -130,73 +127,6 @@ def test_element_ops_r_zero_guard():
     for op in ops:
         diff = np.abs(acc_to_dict(acc, ops)[op] - ref[op][0]).max()
         assert diff / scale < RTOL, op
-
-
-def test_bary_proj():
-    v0, e1, e2, _ = random_triangles(50, seed=4)
-    rng = np.random.default_rng(5)
-    for trial in range(20):
-        x = rng.normal(size=3)       # mostly outside: exercises clamping
-        xs, es = barycentric_projection_batch(x, v0, e1, e2)
-        for i in range(len(v0)):
-            a, b = nb.bary_proj(x, v0[i], e1[i], e2[i])
-            assert abs(a - xs[i]) < 1e-12 and abs(b - es[i]) < 1e-12
-    # degenerate triangle
-    a, b = nb.bary_proj(np.ones(3), np.zeros(3), np.zeros(3), np.zeros(3))
-    assert (a, b) == (1 / 3, 1 / 3)
-
-
-def test_telles_1d_incl_fallback():
-    nodes, _ = gauss_legendre_1d(10)
-    t0 = np.concatenate([np.linspace(0.0, 1.0, 41), [0.001, 0.999]])
-    s0 = np.clip(t0, 0.1, 0.9)
-    u_ref, du_ref = _telles_cubic_batch(nodes, t0, s0)
-    fallback = np.all(du_ref == 1.0, axis=1)
-    assert fallback.any() and not fallback.all(), \
-        "test grid must cover both branches"
-    u = np.empty(10)
-    du = np.empty(10)
-    for i in range(len(t0)):
-        nb.telles_1d(nodes, t0[i], s0[i], u, du)
-        assert np.abs(u - u_ref[i]).max() < 1e-13, t0[i]
-        assert np.abs(du - du_ref[i]).max() < 1e-12, t0[i]
-
-
-def test_telles_rule():
-    v0, e1, e2, _ = random_triangles(30, seed=6)
-    nodes, wg = gauss_legendre_1d(10)
-    rng = np.random.default_rng(7)
-    tmp = np.empty((4, 10))
-    y = np.empty((100, 3))
-    w = np.empty(100)
-    N = np.empty((100, 3))
-    for trial in range(5):
-        x = v0.mean(0) + 0.3 * rng.normal(size=3)
-        xs, es = barycentric_projection_batch(x, v0, e1, e2)
-        xi_eta, wr = telles_rule_batch(xs, es, n_leg=10)
-        y_ref, w_ref, N_ref = map_to_physical_batch_rules(xi_eta, v0, e1, e2,
-                                                          wr)
-        for i in range(len(v0)):
-            # place x near element i
-            xi_ = v0[i] + 0.2 * e1[i] + 0.3 * e2[i] + 0.01 * rng.normal(size=3)
-            xs1, es1 = barycentric_projection_batch(xi_, v0[i:i + 1],
-                                                    e1[i:i + 1], e2[i:i + 1])
-            xe1, wr1 = telles_rule_batch(xs1, es1, n_leg=10)
-            yr, wrr, Nr = map_to_physical_batch_rules(xe1, v0[i:i + 1],
-                                                      e1[i:i + 1],
-                                                      e2[i:i + 1], wr1)
-            a2 = nb.triangle_area2(e1[i], e2[i])
-            nb.telles_rule(xi_, v0[i], e1[i], e2[i], a2, nodes, wg, tmp,
-                           y, w, N)
-            assert rel_err(y, yr[0]) < RTOL
-            assert rel_err(w, wrr[0]) < 1e-12
-            assert rel_err(N, Nr[0]) < 1e-12
-            # far point (batch computed above)
-            nb.telles_rule(x, v0[i], e1[i], e2[i], a2, nodes, wg, tmp,
-                           y, w, N)
-            assert rel_err(y, y_ref[i]) < RTOL
-            assert rel_err(w, w_ref[i]) < 1e-12
-            assert rel_err(N, N_ref[i]) < 1e-12
 
 
 def test_map_rule_duffy():
@@ -236,13 +166,12 @@ def test_near_element(height):
         s = slice(i, i + 1)
         ref = integ.near_block(ops, x, nx, y[s], w[s], Nq, v0[s], e1[s],
                                e2[s], n_hat[s], grad_N[s], in_plane=own)
-        acc = np.zeros((5, 3), np.complex128)
+        acc = np.zeros((4, 3), np.complex128)
         nb.near_element(MASK_ALL, K, x, nx, v0[i], e1[i], e2[i], n_hat[i],
                         grad_N[i], y[i], w[i], Nq, own, acc)
         for op in ops:
             got = acc[nb.OP_ORDER.index(op)]
             assert np.abs(got - ref[op][0]).max() < 1e-12, op
-        assert np.all(acc[nb.I_N] == 0)
 
 
 def test_near_block_matches_independent_quadrature():

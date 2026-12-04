@@ -65,27 +65,6 @@ def dG_dr(r_norm: np.ndarray,
     """
     return G * (1j * k - 1 / r_norm)
 
-def d2G_dr2(r: np.ndarray, 
-            G_vals: np.ndarray, 
-            k: float) -> np.ndarray:
-    """
-    Second radial derivative d^2G/dr^2 for 3D Helmholtz.
-
-    For G(r) = e^{ikr}/(4π r):
-        d^2G/dr^2 = (-k^2 - 2i k / r + 2 / r^2) * G
-
-    Args:
-        r (np.ndarray): Array of shape (...) representing the distance 
-            between source and field points.
-        G_vals (np.ndarray): Array of shape (...) representing the Green's
-            function values G(r,k).
-        k (float): Wavenumber.
-
-    Returns:
-        d2G_dr2: Same shape as r (complex).
-    """
-    return (-k**2 - 2j * k / r + 2.0 / r**2) * G_vals
-
 def dG_dn_y(r_hat: np.ndarray,
             dG_dr: np.ndarray,
             n_y: np.ndarray) -> np.ndarray:

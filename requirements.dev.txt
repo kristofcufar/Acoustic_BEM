@@ -5,6 +5,7 @@ scipy>=1.2.0
 matplotlib>=3.0.0
 pyvista[jupyter]
 trame
+ipykernel
 sphinx
 twine
 wheel

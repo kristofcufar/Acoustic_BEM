@@ -8,14 +8,12 @@ from acoustic_BEM.integrators import (OPERATORS, ElementIntegratorCollocation,
                                       p1_gradients)
 from acoustic_BEM.kernels import G, dG_dr
 from acoustic_BEM.mesh import Mesh
-from acoustic_BEM.quadrature import (barycentric_projection_batch,
-                                     duffy_rule,
+from acoustic_BEM.quadrature import (duffy_rule,
                                      gauss_legendre_1d,
                                      map_to_physical_batch_rules,
                                      map_to_physical_triangle_batch,
                                      shape_functions_P1,
-                                     standard_triangle_quad,
-                                     telles_rule_batch)
+                                     standard_triangle_quad)
 
 try:
     import numba
@@ -48,24 +46,15 @@ def _resolve_backend(backend: str) -> str:
 def _near_elements(integrator, m, grad_N, local, ops, x, n_x, near,
                    y_reg, w_reg, N_reg, own=-1) -> None:
     """
-    Add the near elements of one row to ``local``: closed-form rule for S, D,
-    Kp and NReg, Telles rule for "N". ``own`` is the element containing x.
+    Add the near elements of one row to ``local`` (closed-form rule).
+    ``own`` is the element containing x.
     """
-    geo = (m.v0[near], m.e1[near], m.e2[near])
-    ops_cf = tuple(op for op in ops if op != "N")
-    if ops_cf:
-        res = integrator.near_block(ops_cf, x, n_x, y_reg[near], w_reg[near],
-                                    N_reg, *geo, m.n_hat[near], grad_N[near],
-                                    in_plane=near == own)
-        for op in ops_cf:
-            local[op][near] += res[op]
-    if "N" in ops:
-        xs, es = barycentric_projection_batch(x, *geo)
-        xi_eta, w = telles_rule_batch(xs, es, n_leg=10)
-        y, wp, Nq = map_to_physical_batch_rules(xi_eta, *geo, w)
-        res = integrator.fused_block(("N",), x, n_x, y, wp, Nq,
-                                     m.n_hat[near], grad_N[near])
-        local["N"][near] += res["N"]
+    res = integrator.near_block(ops, x, n_x, y_reg[near], w_reg[near], N_reg,
+                                m.v0[near], m.e1[near], m.e2[near],
+                                m.n_hat[near], grad_N[near],
+                                in_plane=near == own)
+    for op in ops:
+        local[op][near] += res[op]
 
 
 class _CollocationAssembler:
@@ -74,7 +63,7 @@ class _CollocationAssembler:
     frequency changes and the choice of the backend.
 
     Operators: single layer ``S``, double layer ``D``, adjoint double layer
-    ``Kp``, hypersingular ``N`` and its regularised form ``NReg``.
+    ``Kp`` and the regularised hypersingular operator ``NReg``.
 
     Attributes:
         kind (str): Row kernel: "c", "off_node" or "dc".
@@ -118,7 +107,7 @@ class _CollocationAssembler:
         Assemble the collocation matrix for one boundary operator.
 
         Args:
-            operator (str): One of {"S", "D", "Kp", "N", "NReg"}.
+            operator (str): One of {"S", "D", "Kp", "NReg"}.
             verbose (bool): Show progress bar if True.
 
         Returns:
@@ -136,7 +125,7 @@ class _CollocationAssembler:
         requested operators.
 
         Args:
-            ops (tuple[str, ...]): Subset of {"S", "D", "Kp", "N", "NReg"}.
+            ops (tuple[str, ...]): Subset of {"S", "D", "Kp", "NReg"}.
             verbose (bool): Show progress bar if True.
 
         Returns:
@@ -248,9 +237,9 @@ class ContinuousAssembler(_CollocationAssembler):
 
     def _assemble_numpy(self, ops, verbose) -> dict[str, np.ndarray]:
         """
-        Near elements use closed-form integrals of the singular part ("N":
-        Telles rule), singular ones the Duffy rule. Element contributions are
-        scattered to the nodes with bincount.
+        Near elements use closed-form integrals of the singular part, singular
+        ones the Duffy rule. Element contributions are scattered to the nodes
+        with bincount.
         """
         if self.kind == "off_node":
             return self._assemble_off_node(ops, verbose)
@@ -362,7 +351,7 @@ class DiscontinuousAssembler(_CollocationAssembler):
         Element treatment per collocation point x:
             - near elements, including the one that contains x: closed-form
               integrals of the singular part, standard rule for the smooth
-              remainder ("N": Telles rule);
+              remainder;
             - regular elements: standard triangle quadrature;
             - NReg: Maue edge line integrals on all elements.
         """

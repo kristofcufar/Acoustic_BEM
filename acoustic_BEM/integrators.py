@@ -1,10 +1,10 @@
 import numpy as np
 
 from acoustic_BEM.analytic import green_remainder, singular_part
-from acoustic_BEM.kernels import G, d2G_dr2, dG_dr, r_vec
+from acoustic_BEM.kernels import G, dG_dr, r_vec
 from acoustic_BEM.quadrature import gauss_legendre_1d
 
-OPERATORS = ("S", "D", "Kp", "N", "NReg")
+OPERATORS = ("S", "D", "Kp", "NReg")
 
 
 def p1_gradients(v0: np.ndarray, e1: np.ndarray, e2: np.ndarray) -> np.ndarray:
@@ -38,8 +38,8 @@ class ElementIntegratorCollocation:
         S    : ∫ G N_j dS                  (single layer)
         D    : ∫ ∂G/∂n_y N_j dS            (double layer)
         Kp   : ∫ ∂G/∂n_x N_j dS            (adjoint double layer)
-        N    : ∫ ∂²G/(∂n_x ∂n_y) N_j dS    (hypersingular)
-        NReg : N in the regularised form of Maue,
+        NReg : ∫ ∂²G/(∂n_x ∂n_y) N_j dS    (hypersingular),
+               in the regularised form of Maue,
                ∫ k² (n_x·n_y) G N_j - (n_x × ∇_y G)·(n_y × ∇_Γ N_j) dS
     """
 
@@ -140,7 +140,7 @@ class ElementIntegratorCollocation:
         r, G and dG/dr are computed once and shared.
 
         Args:
-            ops: Any subset of {"S", "D", "Kp", "N", "NReg"}.
+            ops: Any subset of {"S", "D", "Kp", "NReg"}.
             x (np.ndarray): Collocation point, shape (3,).
             n_x (np.ndarray): Normal at x, shape (3,).
             y (np.ndarray): Physical quadrature points, shape (K, Q, 3).
@@ -152,7 +152,7 @@ class ElementIntegratorCollocation:
                 functions, shape (K, 3, 3) [element, function, xyz].
                 Required for "NReg".
             remainder (bool): Use only the smooth part of G (see
-                ``near_block``). Not available for "N".
+                ``near_block``).
 
         Returns:
             dict[str, np.ndarray]: Operator -> local rows, shape (K, 3).
@@ -176,9 +176,8 @@ class ElementIntegratorCollocation:
                 return np.einsum("kq,kqj->kj", f * w, N)
 
         out = {}
-        rn_x = r_hat @ n_x if ("Kp" in ops or "N" in ops) else None
-        rn_y = (np.einsum("kqi,ki->kq", r_hat, n_y)
-                if ("D" in ops or "N" in ops) else None)
+        rn_x = r_hat @ n_x if "Kp" in ops else None
+        rn_y = np.einsum("kqi,ki->kq", r_hat, n_y) if "D" in ops else None
         GN = integ(Gv) if ("S" in ops or "NReg" in ops) else None
 
         for op in ops:
@@ -188,11 +187,6 @@ class ElementIntegratorCollocation:
                 out[op] = integ(-dGr * rn_y)
             elif op == "Kp":
                 out[op] = integ(dGr * rn_x)
-            elif op == "N":
-                nxny = (n_y @ n_x)[:, None]
-                f = (-d2G_dr2(r, Gv, k) * rn_x * rn_y
-                     - (dGr / r) * (nxny - rn_x * rn_y))
-                out[op] = integ(f)
             elif op == "NReg":
                 if grad_N is None:
                     raise ValueError("grad_N is required for NReg")

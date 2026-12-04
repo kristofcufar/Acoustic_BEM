@@ -153,8 +153,8 @@ def duffy_rule(n_leg: int = 8,
 
     Args:
         n_leg (int, optional): Number of Gauss-Legendre points along one edge 
-            of the square. The total number of quadrature points will be 
-            n_leg*(n_leg+1)/2. Default is 8.
+            of the square. The total number of quadrature points is
+            N = n_leg**2. Default is 8.
         sing_vert_int (int, optional): Vertex index (0, 1, or 2) where the
             singularity is located. Default is 0.
 
@@ -216,112 +216,6 @@ def permute_to_vertex(xi_eta: np.ndarray,
     else:
         raise ValueError("sing_vert_int must be 0, 1, or 2.")
     
-# ============================================================================
-# Near-singular integration: Telles transformation (K elements at once)
-# ============================================================================
-
-def barycentric_projection_batch(x: np.ndarray,
-                                 v0: np.ndarray,
-                                 e1: np.ndarray,
-                                 e2: np.ndarray) -> tuple[np.ndarray,
-                                                          np.ndarray]:
-    """
-    Project x onto the plane of each triangle, in reference coordinates.
-
-    Degenerate triangles give (1/3, 1/3).
-
-    Args:
-        x (np.ndarray): Point, shape (3,).
-        v0, e1, e2 (np.ndarray): Triangle geometry, shape (K, 3).
-
-    Returns:
-        (xi, eta): Arrays of shape (K,), clamped to the reference triangle.
-    """
-    b = x[None, :] - v0
-    g11 = np.einsum("ki,ki->k", e1, e1)
-    g12 = np.einsum("ki,ki->k", e1, e2)
-    g22 = np.einsum("ki,ki->k", e2, e2)
-    det = g11 * g22 - g12 * g12
-    bad = det <= 1e-14 * g11 * g22      # relative: independent of units
-    det = np.where(bad, 1.0, det)
-    r1 = np.einsum("ki,ki->k", b, e1)
-    r2 = np.einsum("ki,ki->k", b, e2)
-    xi = (g22 * r1 - g12 * r2) / det
-    eta = (-g12 * r1 + g11 * r2) / det
-    xi = np.maximum(xi, 0.0)
-    eta = np.maximum(eta, 0.0)
-    s = xi + eta
-    over = s > 1.0
-    xi = np.where(over, xi / np.where(over, s, 1.0), xi)
-    eta = np.where(over, eta / np.where(over, s, 1.0), eta)
-    xi = np.where(bad, 1.0 / 3.0, xi)
-    eta = np.where(bad, 1.0 / 3.0, eta)
-    return xi, eta
-
-
-def _telles_cubic_batch(u: np.ndarray,
-                        t0: np.ndarray,
-                        s0: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Telles cubic map of the Gauss points for K singularity positions.
-
-    The cubic maps [0, 1] onto itself and has zero slope at s0, which is
-    mapped to t0, so the points cluster around the singularity.
-
-    Args:
-        u (np.ndarray): Gauss-Legendre points on [0, 1], shape (n,).
-        t0, s0 (np.ndarray): Singularity and reference positions, shape (K,).
-
-    Returns:
-        (u_map, du): Arrays of shape (K, n). Falls back to the identity map
-        where the cubic is not monotone.
-    """
-    s2 = s0 * s0
-    s3 = s2 * s0
-    M = np.empty((len(t0), 3, 3))
-    M[:, 0, :] = 1.0
-    M[:, 1, 0], M[:, 1, 1], M[:, 1, 2] = s3, s2, s0
-    M[:, 2, 0], M[:, 2, 1], M[:, 2, 2] = 3 * s2, 2 * s0, 1.0
-    rhs = np.stack([np.ones_like(t0), t0, np.zeros_like(t0)], axis=1)
-    abc = np.linalg.solve(M, rhs[..., None])[..., 0]
-    a, b, c = abc[:, 0:1], abc[:, 1:2], abc[:, 2:3]
-    u_map = a * u**3 + b * u**2 + c * u
-    du = 3 * a * u**2 + 2 * b * u + c
-    bad = np.any(du <= 0, axis=1)
-    if np.any(bad):
-        u_map[bad] = u
-        du[bad] = 1.0
-    return u_map, du
-
-
-def telles_rule_batch(u_star: np.ndarray,
-                      v_star: np.ndarray,
-                      n_leg: int = 10) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Telles rule on the reference triangle for K singularity positions.
-
-    Args:
-        u_star, v_star (np.ndarray): Singularity coordinates, shape (K,).
-        n_leg (int): Gauss-Legendre points per direction.
-
-    Returns:
-        xi_eta (np.ndarray): Reference points, shape (K, n_leg², 2).
-        w (np.ndarray): Reference weights, shape (K, n_leg²).
-    """
-    nodes, wg = gauss_legendre_1d(n_leg)
-    u_map, du = _telles_cubic_batch(nodes, u_star,
-                                    np.clip(u_star, 0.1, 0.9))
-    v_map, dv = _telles_cubic_batch(nodes, v_star,
-                                    np.clip(v_star, 0.1, 0.9))
-    K = len(u_star)
-    XI = u_map[:, :, None] * (1.0 - v_map[:, None, :])
-    ETA = u_map[:, :, None] * v_map[:, None, :]
-    w = ((wg[:, None] * wg[None, :])[None]
-         * du[:, :, None] * dv[:, None, :] * u_map[:, :, None])
-    xi_eta = np.stack([XI.reshape(K, -1), ETA.reshape(K, -1)], axis=-1)
-    return xi_eta, w.reshape(K, -1)
-
-
 def map_to_physical_batch_rules(xi_eta: np.ndarray,
                                 v0: np.ndarray,
                                 e1: np.ndarray,
