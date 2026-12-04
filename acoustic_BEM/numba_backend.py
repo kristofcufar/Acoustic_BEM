@@ -1,22 +1,55 @@
-"""
-Numba building blocks for collocation BEM assembly.
+"""Numba kernels for the collocation assembly.
 
-Every function here is a 1:1 port of a NumPy routine in ``integrators.py``,
-``quadrature.py`` or ``matrix_assembly.py``. The NumPy code stays the
-reference implementation; ``tests/test_numba_backend.py`` checks each block
-against it.
+The kernels are ports of NumPy routines in ``integrators.py``,
+``analytic.py``, ``quadrature.py`` and ``matrix_assembly.py``. The NumPy code
+stays the reference implementation; ``tests/test_numba_backend.py`` checks the
+kernels against it.
 
 numba is an optional dependency: ``matrix_assembly.py`` imports this module
 only if numba is installed and uses the NumPy path otherwise.
 
-Conventions:
-    - Operator bitmask: S=1, D=2, Kp=4, NReg=8 (see ``OP_BITS``).
-    - Accumulator ``acc`` has shape (4, 3) complex128: one row per operator
-      in the order of ``OP_ORDER``, one column per local P1 function.
-      Building blocks *add* to ``acc``; callers zero it.
-    - Quadrature work buffers (y, w, N, edge table E) are
-      passed in by the caller. maue_edge_near still allocates
-      a few (3,)-sized arrays per call.
+Notes
+-----
+Kernel arguments, with Ne elements, Nn nodes, R collocation points, Q points
+of the standard rule, Eu unique edges and P Gauss points per edge::
+
+    row0, row1     row range, row1 excluded
+    mask           operator bitmask: S=1, D=2, Kp=4, NReg=8 (OP_BITS)
+    k              wavenumber
+    edges          add the edge terms to NReg
+    X, NX          (R, 3)       collocation points and normals
+    own_of         (R,)         element that contains each point
+    conn           (Ne, 3)      connectivity
+    thr            (Ne,)        centroid distance limit of near elements
+    centroids      (Ne, 3)      element centroids
+    v0, e1, e2     (Ne, 3)      first vertex and edge vectors
+    n_hat          (Ne, 3)      unit element normals
+    a2             (Ne,)        twice the element areas
+    grad_N         (Ne, 3, 3)   P1 surface gradients
+    y_reg          (Ne, Q, 3)   physical points of the standard rule
+    w_reg          (Ne, Q)      physical weights of the standard rule
+    N_reg          (Q, 3)       shape functions of the standard rule
+    duf_xi         (3, Qd, 2)   Duffy reference points for each vertex
+    duf_w          (3, Qd)      Duffy reference weights for each vertex
+    edg_n, edg_w   (10,)        Gauss rule for the edges of near elements
+    eu_t           (Eu, 3)      unit tangents t of the unique edges
+    eu_y           (Eu, P, 3)   Gauss points y on the unique edges
+    eu_c           (Eu, P, 3)   y x t
+    eu_wL          (Eu, P)      Gauss weights times edge length
+    eu_s           (P,)         Gauss points on [0, 1]
+    edge_id        (Ne, 3)      unique edge of each element edge
+    edge_sign      (Ne, 3)      its orientation, 1 or -1
+    edge_first     (Ne, 3)      its end at the first node, 0 or 1
+    pts, ptr       interior points of node i: pts[ptr[i]:ptr[i + 1]]
+    slot           (4,)         position of each operator in out, or -1
+    out            (operators, rows, columns); rows are overwritten
+    done           (rows,)      set to 1 when a row is finished
+
+Kernels for a single element use ``x, nx`` for the collocation point, ``ny``
+for the element normal, ``gradN`` for the gradients and ``y, w, N`` for the
+rule. They add to ``acc``, shape (4, 3) [operator, shape function]; the caller
+sets it to zero. The operators in ``acc`` and ``slot`` have the order of
+``OP_ORDER``.
 """
 import math
 
@@ -57,14 +90,12 @@ def ops_to_mask(ops) -> int:
 
 @_jit_inline
 def _green(r, inv_r, k):
-    """
-    G = exp(ikr)/(4πr) and dG/dr = G (ik - 1/r), with inv_r = 1/r.
+    """G = exp(ikr)/(4πr) and dG/dr = G (ik - 1/r), with inv_r = 1/r.
 
     Complex values are only multiplied by real reciprocals: numba's complex
-    division raises ZeroDivisionError even with error_model="numpy", while
-    the NumPy path returns inf/nan. The caller computes 1/r once and the
-    kernels multiply by it (one division per point; differs from the
-    NumPy path by round-off only).
+    division raises ZeroDivisionError even with error_model="numpy", while the
+    NumPy path returns inf/nan. The results differ from the NumPy path by
+    round-off only.
     """
     kr = k * r
     G = complex(math.cos(kr), math.sin(kr)) * (inv_r * (1.0 / FOUR_PI))
@@ -92,22 +123,10 @@ def _green_rem(r, k):
 
 @_jit_inline
 def element_ops(mask, k, x, nx, y, w, N, ny, gradN, acc, rem=False):
-    """
-    All requested operators on one element; adds to ``acc`` (4, 3).
+    """All requested operators on one element; adds to ``acc``.
 
-    Port of ``ElementIntegratorCollocation.fused_block`` for K = 1.
-
-    Args:
-        mask (int): Operator bitmask.
-        k (float): Wavenumber.
-        x, nx (ndarray): Collocation point and its normal, shape (3,).
-        y (ndarray): Physical quadrature points, shape (Q, 3).
-        w (ndarray): Physical weights, shape (Q,).
-        N (ndarray): Shape functions at the points, shape (Q, 3).
-        ny (ndarray): Element normal, shape (3,).
-        gradN (ndarray): Surface gradients of the P1 functions, (3, 3).
-        acc (ndarray): Accumulator, shape (4, 3) complex128.
-        rem (bool): Use only the smooth remainder of G.
+    Port of ``ElementIntegratorCollocation.fused_block``. ``rem`` selects the
+    smooth remainder of G.
     """
     Q = y.shape[0]
     nxny = nx[0] * ny[0] + nx[1] * ny[1] + nx[2] * ny[2]
@@ -211,17 +230,9 @@ def triangle_area2(e1, e2):
 
 @_jit_inline
 def map_rule(xi_eta, w_ref, v0, e1, e2, a2, y, w, N):
-    """
-    Map a reference rule to one physical triangle (writes y, w, N).
+    """Map a reference rule to one triangle; writes ``y``, ``w`` and ``N``.
 
-    Port of ``map_to_physical_batch_rules`` for K = 1.
-
-    Args:
-        xi_eta (ndarray): Reference points, shape (Q, 2).
-        w_ref (ndarray): Reference weights, shape (Q,).
-        v0, e1, e2 (ndarray): Triangle geometry, shape (3,).
-        a2 (float): |e1 x e2|.
-        y, w, N (ndarray): Outputs, shapes (Q, 3), (Q,), (Q, 3).
+    Port of ``map_to_physical_batch_rules``.
     """
     for q in range(xi_eta.shape[0]):
         xi = xi_eta[q, 0]
@@ -241,11 +252,10 @@ def map_rule(xi_eta, w_ref, v0, e1, e2, a2, y, w, N):
 @_jit
 def near_element(mask, k, x, nx, v0, e1, e2, ny, gradN, y, w, N, in_plane,
                  acc):
-    """
-    S, D, Kp and NReg on an element close to (or containing) x.
+    """All requested operators on one element close to x, or containing x.
 
-    Port of ``near_block`` / ``analytic.singular_part`` for K = 1 (see there
-    for the formulas).
+    Port of ``near_block`` and ``analytic.singular_part``; adds to ``acc``.
+    ``in_plane`` is True if the element contains x.
     """
     element_ops(mask, k, x, nx, y, w, N, ny, gradN, acc, True)
 
@@ -297,6 +307,8 @@ def near_element(mask, k, x, nx, v0, e1, e2, ny, gradN, y, w, N, in_plane,
             Lm = math.log((Rb + sb) / (Ra + sa))
         else:
             Lm = math.log((Ra - sa) / (Rb - sb))
+        if not math.isfinite(Lm):       # x on the edge: limit of S, D
+            Lm = 0.0
         L1 = 0.5 * (sb * Rb - sa * Ra + R02 * Lm)
         Ra3 = Ra * Ra * Ra
         Rb3 = Rb * Rb * Rb
@@ -372,12 +384,11 @@ def near_element(mask, k, x, nx, v0, e1, e2, ny, gradN, y, w, N, in_plane,
 
 
 @_jit
-def maue_edge_near(k, x, nx, v0, e1, e2, g_s, g_w, out):
-    """
-    Edge integrals with rules graded around the foot of the perpendicular.
+def edge_near(k, x, nx, v0, e1, e2, g_s, g_w, out):
+    """Edge terms of one element close to x; adds to ``out``, shape (3,).
 
-    Port of ``ElementIntegratorCollocation.maue_edge_terms(near=True)``.
-    Adds to ``out`` (3,) complex128.
+    Port of ``ElementIntegratorCollocation.edge_terms`` with
+    ``near=True``. ``g_s`` and ``g_w`` are the Gauss rule on [0, 1].
     """
     verts = np.empty((3, 3))
     for c in range(3):
@@ -438,11 +449,9 @@ def maue_edge_near(k, x, nx, v0, e1, e2, g_s, g_w, out):
 
 @_jit
 def edge_regular_row(k, x, nx, eu_t, eu_y, eu_c, eu_wL, eu_s, E):
-    """
-    Maue edge integrals for all unique edges (writes E, shape (Eu, 2)).
+    """Edge integrals of all unique edges; writes ``E``, shape (Eu, 2).
 
     Port of the first half of ``DiscontinuousAssembler._edge_regular_all``.
-    Uses d·(t x n_x) = t·(n_x x x) - (y x t)·n_x with d = x - y.
     """
     nxx0 = nx[1] * x[2] - nx[2] * x[1]
     nxx1 = nx[2] * x[0] - nx[0] * x[2]
@@ -470,11 +479,9 @@ def edge_regular_row(k, x, nx, eu_t, eu_y, eu_c, eu_wL, eu_s, E):
 
 @_jit_inline
 def edge_scatter(E, edge_id, edge_sign, edge_first, el, out):
-    """
-    Add the unique-edge results of element ``el`` to ``out`` (3,).
+    """Add the unique-edge results of element ``el`` to ``out``, shape (3,).
 
-    Port of the second half of ``_edge_regular_all``: edge a runs from local
-    node a to node a+1; its orientation sign and endpoint order are applied.
+    Port of the second half of ``DiscontinuousAssembler._edge_regular_all``.
     """
     for a in range(3):
         eid = edge_id[el, a]
@@ -503,7 +510,7 @@ def _dc_row(row, mask, k, do_edges, X, NX, own_of, thr,
             edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
             edge_id, edge_sign, edge_first, slot, out,
             acc, eout, E):
-    """One collocation row of :func:`assemble_dc_rows` (writes out[:, row])."""
+    """One row of ``assemble_dc_rows``; writes ``out[:, row]``."""
     Ne = v0.shape[0]
     x = X[row]
     nx = NX[row]
@@ -526,8 +533,8 @@ def _dc_row(row, mask, k, do_edges, X, NX, own_of, thr,
         if do_edges:
             eout[:] = 0.0
             if near:
-                maue_edge_near(k, x, nx, v0[e], e1[e], e2[e], edg_n,
-                               edg_w, eout)
+                edge_near(k, x, nx, v0[e], e1[e], e2[e], edg_n,
+                          edg_w, eout)
             else:
                 edge_scatter(E, edge_id, edge_sign, edge_first, e, eout)
             for j in range(3):
@@ -545,25 +552,9 @@ def assemble_dc_rows(row0, row1, mask, k, edges, X, NX, own_of, thr,
                      y_reg, w_reg, N_reg,
                      edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
                      edge_id, edge_sign, edge_first, slot, out, done):
-    """
-    Collocation rows ``row0 .. row1-1`` of the discontinuous P1 operators
-    (serial driver; :func:`assemble_dc_rows_par` is the parallel one).
+    """Rows of the discontinuous P1 operators (serial driver).
 
-    Same element treatment as ``DiscontinuousAssembler.assemble_many``:
-        - near elements (centroid distance < thr[e]) and the own element
-          ``own_of[row]``: closed-form rule;
-        - regular elements: shared rule ``y_reg, w_reg, N_reg``;
-        - NReg with ``edges``: graded edge rule on near elements (own
-          included), unique-edge table on regular elements.
-
-    Args:
-        mask (int): Operator bitmask.
-        edges (bool): Add the Maue edge terms to NReg.
-        slot (ndarray): (4,) int, position of each operator in ``out``
-            (-1 if not requested), in the order of ``OP_ORDER``.
-        out (ndarray): (n_ops, R, 3*Ne) complex128; rows are overwritten.
-        done (ndarray): (R,) uint8; set to 1 when a row is finished (read
-            by the progress bar while the kernel runs).
+    Port of ``DiscontinuousAssembler.iter_rows``.
     """
     do_edges = edges and (mask & M_NREG) != 0
     n_eu = eu_t.shape[0] if do_edges else 0
@@ -584,7 +575,7 @@ def assemble_dc_rows_par(row0, row1, mask, k, edges, X, NX, own_of, thr,
                      y_reg, w_reg, N_reg,
                      edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
                      edge_id, edge_sign, edge_first, slot, out, done):
-    """Parallel driver of :func:`assemble_dc_rows` (prange over rows)."""
+    """Parallel driver of ``assemble_dc_rows``."""
     do_edges = edges and (mask & M_NREG) != 0
     n_eu = eu_t.shape[0] if do_edges else 0
     for row in prange(row0, row1):
@@ -613,7 +604,7 @@ def _c_buffers(Qd):
 def _c_row(row, mask, k, X, NX, conn, thr, centroids,
            v0, e1, e2, n_hat, grad_N, y_reg, w_reg, N_reg,
            a2, duf_xi, duf_w, slot, out, acc, ty, tw, tN):
-    """One collocation row of :func:`assemble_c_rows` (writes out[:, row])."""
+    """One row of ``assemble_c_rows``; writes ``out[:, row]``."""
     Ne = v0.shape[0]
     Nn = out.shape[2]
     mask_sing = mask & ~M_KP
@@ -658,29 +649,9 @@ def _c_row(row, mask, k, X, NX, conn, thr, centroids,
 def assemble_c_rows(row0, row1, mask, k, X, NX, conn, thr, centroids,
                     v0, e1, e2, n_hat, grad_N, y_reg, w_reg, N_reg,
                     a2, duf_xi, duf_w, slot, out, done):
-    """
-    Collocation rows ``row0 .. row1-1`` of the continuous P1 operators
-    (serial driver; :func:`assemble_c_rows_par` is the parallel one).
+    """Rows of the continuous P1 operators (serial driver).
 
-    Same element treatment as ``ContinuousAssembler.assemble_many``:
-        - singular elements (``row`` is one of their nodes): Duffy rule
-          for the local vertex of the node; Kp is skipped (zero with the
-          facet normal);
-        - near elements (centroid distance < thr[e]): closed-form rule;
-        - regular elements: shared rule ``y_reg, w_reg, N_reg``.
-    Element results are added to the global columns ``conn[e, j]`` in
-    element order (as ``np.bincount`` over the flat connectivity).
-
-    Args:
-        mask (int): Operator bitmask.
-        X, NX (ndarray): Nodes and nodal normals, shape (Nn, 3).
-        conn (ndarray): Connectivity, shape (Ne, 3) int64.
-        duf_xi, duf_w (ndarray): Duffy reference rules for the three
-            singular vertices, shapes (3, Qd, 2) and (3, Qd).
-        slot (ndarray): (4,) int, position of each operator in ``out``
-            (-1 if not requested), in the order of ``OP_ORDER``.
-        out (ndarray): (n_ops, Nn, Nn) complex128; rows are overwritten.
-        done (ndarray): (Nn,) uint8; set to 1 when a row is finished.
+    Port of ``ContinuousAssembler._assemble_numpy``.
     """
     acc, ty, tw, tN = _c_buffers(duf_w.shape[1])
     for row in range(row0, row1):
@@ -694,7 +665,7 @@ def assemble_c_rows(row0, row1, mask, k, X, NX, conn, thr, centroids,
 def assemble_c_rows_par(row0, row1, mask, k, X, NX, conn, thr, centroids,
                     v0, e1, e2, n_hat, grad_N, y_reg, w_reg, N_reg,
                     a2, duf_xi, duf_w, slot, out, done):
-    """Parallel driver of :func:`assemble_c_rows` (prange over rows)."""
+    """Parallel driver of ``assemble_c_rows``."""
     Qd = duf_w.shape[1]
     for row in prange(row0, row1):
         acc, ty, tw, tN = _c_buffers(Qd)
@@ -739,15 +710,9 @@ def assemble_off_node_rows(row0, row1, mask, k, pts, ptr, conn, X, NX, own_of,
                            y_reg, w_reg, N_reg,
                            edg_n, edg_w, eu_t, eu_y, eu_c, eu_wL, eu_s,
                            edge_id, edge_sign, edge_first, slot, out, done):
-    """
-    Rows ``row0 .. row1-1`` of the continuous P1 operators with off-node
-    collocation (serial driver).
+    """Rows of the off-node continuous P1 operators (serial driver).
 
-    Args:
-        pts, ptr (ndarray): Interior collocation points of node i are
-            ``pts[ptr[i]:ptr[i + 1]]``.
-        conn (ndarray): Connectivity, shape (Ne, 3) int64.
-        Others: see :func:`assemble_dc_rows`; ``out`` is (n_ops, Nn, Nn).
+    Port of ``ContinuousAssembler._assemble_off_node``.
     """
     nops = out.shape[0]
     for node in range(row0, row1):
@@ -769,7 +734,7 @@ def assemble_off_node_rows_par(row0, row1, mask, k, pts, ptr, conn, X, NX,
                                edg_n, edg_w, eu_t, eu_y, eu_c,
                                eu_wL, eu_s, edge_id, edge_sign, edge_first,
                                slot, out, done):
-    """Parallel driver of :func:`assemble_off_node_rows`."""
+    """Parallel driver of ``assemble_off_node_rows``."""
     nops = out.shape[0]
     for node in prange(row0, row1):
         acc, eout, E = _dc_buffers(0)
@@ -804,10 +769,12 @@ _KERNELS = {
 
 
 def _f64(a):
+    """Contiguous float64 array."""
     return np.ascontiguousarray(a, np.float64)
 
 
 def _i64(a):
+    """Contiguous int64 array."""
     return np.ascontiguousarray(a, np.int64)
 
 
@@ -823,9 +790,10 @@ def _pack_geometry(assembler) -> dict:
 
 
 def _pack_dc(assembler) -> dict:
+    """Kernel data of a ``DiscontinuousAssembler``."""
     em = assembler.element_mesh
     edg_n, edg_w = gauss_legendre_1d(10)
-    if assembler.maue_edge_terms:
+    if assembler.edge_terms:
         edges = dict(
             eu_t=_f64(assembler._eu_t), eu_y=_f64(assembler._eu_y),
             eu_c=_f64(assembler._eu_c), eu_wL=_f64(assembler._eu_wL),
@@ -839,13 +807,14 @@ def _pack_dc(assembler) -> dict:
             eu_s=np.zeros(1), edge_id=np.zeros((0, 3), np.int64),
             edge_sign=np.zeros((0, 3)), edge_first=np.zeros((0, 3), np.int64))
     return dict(
-        _pack_geometry(assembler), edges=bool(assembler.maue_edge_terms),
+        _pack_geometry(assembler), edges=bool(assembler.edge_terms),
         X=_f64(em.collocation_points), NX=_f64(em.collocation_normals),
         own_of=np.arange(em.num_dofs, dtype=np.int64) // 3,
         edg_n=edg_n, edg_w=edg_w, **edges)
 
 
 def _pack_c(assembler) -> dict:
+    """Kernel data of a ``ContinuousAssembler`` with vertex collocation."""
     m = assembler.mesh
     duffy = [duffy_rule(n_leg=10, sing_vert_int=loc) for loc in range(3)]
     return dict(
@@ -855,7 +824,7 @@ def _pack_c(assembler) -> dict:
 
 
 def _pack_off_node(assembler) -> dict:
-    """Interior-point data plus the node -> interior point lists."""
+    """Kernel data of a ``ContinuousAssembler`` with off-node collocation."""
     conn = _i64(assembler.mesh.mesh_elements)
     counts = np.bincount(conn.ravel(), minlength=assembler.num_dofs)
     return dict(_pack_dc(assembler._off_node), conn=conn,
@@ -867,9 +836,19 @@ _PACKERS = {"dc": _pack_dc, "c": _pack_c, "off_node": _pack_off_node}
 
 
 def pack(assembler) -> tuple:
-    """
-    Packed kernel arguments of an assembler, in the order the kernel of its
-    ``kind`` expects. They do not depend on k: build once and reuse.
+    """Kernel arguments of an assembler, in the order its kernel expects.
+
+    They do not depend on k: build them once and reuse them.
+
+    Parameters
+    ----------
+    assembler : ContinuousAssembler or DiscontinuousAssembler
+        Assembler.
+
+    Returns
+    -------
+    tuple
+        Kernel arguments.
     """
     data = _PACKERS[assembler.kind](assembler)
     return tuple(data[name] for name in _KERNELS[assembler.kind][2])
@@ -877,22 +856,29 @@ def pack(assembler) -> tuple:
 
 def assemble(assembler, ops, packed=None, row0=0, row1=None, out=None,
              parallel=True, done=None) -> dict:
-    """
-    Assemble operators with the numba row kernel of the assembler's ``kind``.
+    """Assemble operators with the row kernel of an assembler.
 
-    Args:
-        assembler: ``ContinuousAssembler`` or ``DiscontinuousAssembler``.
-        ops (tuple[str, ...]): Operators, subset of ``OP_ORDER``.
-        packed (tuple | None): Result of :func:`pack` (built if None).
-        row0, row1 (int): Row range (default: all rows).
-        out (ndarray | None): Preallocated (len(ops), n, n) complex128, with
-            n the number of DOFs.
-        parallel (bool): prange driver (default) or the serial one.
-        done (ndarray | None): (n,) uint8 progress flags, set to 1 per
-            finished row (allocated if None).
+    Parameters
+    ----------
+    assembler : ContinuousAssembler or DiscontinuousAssembler
+        Assembler with n DOFs.
+    ops : tuple of str
+        Operators, subset of ``OP_ORDER``.
+    packed : tuple, optional
+        Result of ``pack``. Built if not given.
+    row0, row1 : int, optional
+        Row range, ``row1`` excluded. By default all rows.
+    out : ndarray, shape (len(ops), n, n), optional
+        Complex array for the result. Allocated if not given.
+    parallel : bool, default True
+        Use the parallel driver.
+    done : ndarray of uint8, shape (n,), optional
+        Progress flags, set to 1 when a row is finished.
 
-    Returns:
-        dict[str, ndarray]: Operator -> (n, n) view into ``out``.
+    Returns
+    -------
+    dict of str to ndarray, shape (n, n)
+        View into ``out`` for each operator.
     """
     n = assembler.num_dofs
     if packed is None:

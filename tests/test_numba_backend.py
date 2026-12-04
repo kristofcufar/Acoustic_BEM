@@ -1,8 +1,6 @@
-"""
-Unit tests: numba building blocks against their NumPy reference routines.
+"""Unit tests: numba kernels against their NumPy reference routines.
 
-Each block in acoustic_BEM/numba_backend.py is a 1:1 port; results must agree
-to round-off (relative tolerance 1e-13 unless noted).
+Results must agree to round-off (relative tolerance 1e-13 unless noted).
 """
 import numpy as np
 import pytest
@@ -174,9 +172,37 @@ def test_near_element(height):
             assert np.abs(got - ref[op][0]).max() < 1e-12, op
 
 
+@pytest.mark.parametrize("x", [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0),
+                               (0.0, 1.0, 0.0), (0.5, 0.0, 0.0)])
+def test_near_element_point_on_edge(x):
+    """x on a vertex or edge of a near element: finite, numba == NumPy.
+
+    This occurs on unmerged or touching meshes.
+    """
+    v0, e1, e2, ny = np.array([[[0.0, 0.0, 0.0]], [[1.0, 0.0, 0.0]],
+                               [[0.0, 1.0, 0.0]], [[0.0, 0.0, 1.0]]])
+    grad_N = p1_gradients(v0, e1, e2)
+    xi, wr = standard_triangle_quad(7)
+    Nq = shape_functions_P1(xi)
+    y, a2 = map_to_physical_triangle_batch(xi, v0, e1, e2)
+    w = wr[None] * a2[:, None]
+    x = np.array(x)
+    nx = unit(np.array([0.3, -0.5, 0.8]))
+    ref = ElementIntegratorCollocation(K).near_block(
+        nb.OP_ORDER, x, nx, y, w, Nq, v0, e1, e2, ny, grad_N)
+    acc = np.zeros((4, 3), np.complex128)
+    nb.near_element(MASK_ALL, K, x, nx, v0[0], e1[0], e2[0], ny[0],
+                    grad_N[0], y[0], w[0], Nq, False, acc)
+    assert np.isfinite(acc).all()
+    for op, got in acc_to_dict(acc, nb.OP_ORDER).items():
+        assert np.abs(got - ref[op][0]).max() < 1e-12, op
+
+
 def test_near_block_matches_independent_quadrature():
-    """Closed-form rule vs fine polar (x in the element) and vs a fine
-    Gauss rule (x above the element), for a small element (kh = 0.1)."""
+    """Closed-form rule vs fine rules, for a small element (kh = 0.1).
+
+    Polar rule for x in the element, Gauss rule for x above it.
+    """
     v0, e1, e2, n_hat = random_triangles(6, seed=12)
     h = np.linalg.norm(e1, axis=1).max()
     v0, e1, e2 = (a * 0.1 / (K * h) for a in (v0, e1, e2))
@@ -213,7 +239,7 @@ def test_near_block_matches_independent_quadrature():
 
 
 @pytest.mark.parametrize("dist", [0.3, 0.03, 0.003])
-def test_maue_edge_near(dist):
+def test_edge_near(dist):
     v0, e1, e2, n_hat = random_triangles(15, seed=10)
     g_s, g_w = gauss_legendre_1d(10)
     integ = ElementIntegratorCollocation(K)
@@ -221,10 +247,10 @@ def test_maue_edge_near(dist):
     for i in range(len(v0)):
         x = v0[i] + 0.3 * e1[i] + 0.4 * e2[i] + dist * rng.normal(size=3)
         nx = unit(rng.normal(size=3))
-        ref = integ.maue_edge_terms(x, nx, v0[i:i + 1], e1[i:i + 1],
-                                    e2[i:i + 1], near=True, n_gauss=10)[0]
+        ref = integ.edge_terms(x, nx, v0[i:i + 1], e1[i:i + 1],
+                               e2[i:i + 1], near=True, n_gauss=10)[0]
         out = np.zeros(3, np.complex128)
-        nb.maue_edge_near(K, x, nx, v0[i], e1[i], e2[i], g_s, g_w, out)
+        nb.edge_near(K, x, nx, v0[i], e1[i], e2[i], g_s, g_w, out)
         assert rel_err(out, ref) < RTOL
 
 
@@ -254,18 +280,18 @@ def test_edge_regular_row_and_scatter():
 # Full discontinuous row kernel vs DiscontinuousAssembler (NumPy path)
 # ---------------------------------------------------------------------------
 
-def _dc_assembler(levels, maue):
+def _dc_assembler(levels, edges):
     V, F = icosphere(levels)
     m = Mesh(Body(V, F, np.ones(len(V), complex), None, frequency=300.0),
              None, Field())
     em = DiscontinuousP1Mesh(m)
     return DiscontinuousAssembler(em, ElementIntegratorCollocation(m.k),
-                                  maue_edge_terms=maue, backend="numpy")
+                                  edge_terms=edges, backend="numpy")
 
 
-@pytest.mark.parametrize("maue", [True, False])
-def test_assemble_dc_matches_numpy(maue):
-    asm = _dc_assembler(1, maue)
+@pytest.mark.parametrize("edges", [True, False])
+def test_assemble_dc_matches_numpy(edges):
+    asm = _dc_assembler(1, edges)
     ref = asm.assemble_many(nb.OP_ORDER, verbose=False)
     got = nb.assemble(asm, nb.OP_ORDER)
     for op in nb.OP_ORDER:
@@ -312,8 +338,7 @@ def test_assemble_c_matches_numpy():
 
 
 def test_assemble_off_node_matches_numpy():
-    """Off-node collocation: numba vs NumPy, serial vs parallel, and the
-    integrated backend path."""
+    """Off-node collocation: numba vs NumPy, serial vs parallel, backend."""
     asm = _c_assembler(1, "off_node")
     ref = asm.assemble_many(nb.OP_ORDER, verbose=False)
     par = nb.assemble(asm, nb.OP_ORDER)
@@ -347,7 +372,7 @@ def test_assemble_c_subset_and_rows():
 # Parallel drivers: bit-identical to the serial ones
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("kind", ["DC", "DC_nomaue", "C"])
+@pytest.mark.parametrize("kind", ["DC", "DC_noedges", "C"])
 def test_parallel_matches_serial_bitwise(kind):
     if kind == "C":
         asm, fn = _c_assembler(2), nb.assemble
@@ -381,8 +406,10 @@ def test_backend_resolution():
 @pytest.mark.parametrize("kind", ["DC", "C"])
 @pytest.mark.parametrize("verbose", [False, True])
 def test_assembler_backend_numba(kind, verbose):
-    """assemble_many with backend='numba' (chunked progress, n_threads,
-    cached pack, frequency change) matches the NumPy path."""
+    """assemble_many with backend='numba' matches the NumPy path.
+
+    Covers the progress bar, n_threads, the cached pack and a frequency change.
+    """
     asm = _c_assembler(1) if kind == "C" else _dc_assembler(1, True)
     ref = asm.assemble_many(nb.OP_ORDER, verbose=False)
     asm.backend, asm.n_threads = "numba", 2

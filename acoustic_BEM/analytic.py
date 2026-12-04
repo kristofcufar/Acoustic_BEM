@@ -1,11 +1,10 @@
-"""
-Closed-form near-singular integrals on flat P1 triangles.
+"""Closed-form near-singular integrals on flat P1 triangles.
 
-The Helmholtz kernel is split as
+The Helmholtz kernel is split, with R the distance between x and y, as ::
 
-    G = (1/R - k² R/2) / 4π + G_rem,    R = |x - y|,
+    G = (1/R - k² R/2) / 4π + G_rem
 
-where the first part holds the singular and the first non-smooth term. It is
+The first part holds the singular and the first non-smooth term. It is
 integrated exactly here (recursions of Ylä-Oijala & Taskinen, 2003). G_rem is
 smooth enough for the standard triangle rule, for any distance of x from the
 element, including x inside the element.
@@ -14,10 +13,24 @@ import numpy as np
 
 
 def green_remainder(r: np.ndarray, k: float) -> tuple[np.ndarray, np.ndarray]:
-    """
-    G_rem = (exp(ikr) - 1 + k²r²/2) / (4πr) and its derivative in r.
+    """Smooth remainder of the Green's function and its derivative in r.
 
-    Uses the power series for small kr, where the formula loses digits.
+    G_rem = (exp(ikr) - 1 + k²r²/2) / (4πr). For small kr, where this formula
+    loses digits, the power series is used.
+
+    Parameters
+    ----------
+    r : ndarray
+        Distance between source and field points.
+    k : float
+        Wavenumber.
+
+    Returns
+    -------
+    G_rem : ndarray
+        Remainder, same shape as ``r``.
+    dG_rem : ndarray
+        Derivative in r, same shape as ``r``.
     """
     z = k * r
     small = z < 0.02
@@ -35,21 +48,36 @@ def singular_part(x: np.ndarray, n_x: np.ndarray, v0: np.ndarray,
                   grad_N: np.ndarray, k: float,
                   in_plane: np.ndarray | bool = False
                   ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Exact integrals of the singular part of G on K triangles.
+    """Exact integrals of the singular part of G on K triangles.
 
-    Args:
-        x (np.ndarray): Field points, shape (K, 3) or (3,).
-        n_x (np.ndarray): Normal at x, shape (3,).
-        v0, e1, e2, n_y (np.ndarray): Triangle geometry, shape (K, 3).
-        grad_N (np.ndarray): P1 surface gradients, shape (K, 3, 3).
-        k (float): Wavenumber.
-        in_plane (bool | np.ndarray): x lies inside the element; its height
-            above the plane is set to exactly zero (principal values).
+    Parameters
+    ----------
+    x : ndarray, shape (K, 3) or (3,)
+        Field points.
+    n_x : ndarray, shape (3,)
+        Normal at x.
+    v0, e1, e2 : ndarray, shape (K, 3)
+        First vertex and edge vectors of the triangles.
+    n_y : ndarray, shape (K, 3)
+        Unit triangle normals.
+    grad_N : ndarray, shape (K, 3, 3)
+        P1 surface gradients [element, function, xyz].
+    k : float
+        Wavenumber.
+    in_plane : bool or ndarray of bool, shape (K,), default False
+        True if x lies inside the element. Its height above the plane is then
+        set to exactly zero (principal values).
 
-    Returns:
-        S, D, Kp (K, 3): ∫ G N_j, ∫ ∂G/∂n_y N_j, ∫ ∂G/∂n_x N_j.
-        I (K, 3): the vector ∫ ∇_y G.
+    Returns
+    -------
+    S : ndarray, shape (K, 3)
+        ∫ G N_j dS.
+    D : ndarray, shape (K, 3)
+        ∫ ∂G/∂n_y N_j dS.
+    Kp : ndarray, shape (K, 3)
+        ∫ ∂G/∂n_x N_j dS.
+    I : ndarray, shape (K, 3)
+        Vector ∫ ∇_y G dS.
     """
     x = np.broadcast_to(x, v0.shape)
     va = np.stack([v0, v0 + e1, v0 + e2], axis=1)              # (K,3,3)

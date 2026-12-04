@@ -1,3 +1,8 @@
+"""Quadrature rules and P1 shape functions on triangles.
+
+Reference coordinates (ξ, η) refer to the triangle with the vertices (0, 0),
+(1, 0) and (0, 1).
+"""
 from functools import lru_cache
 
 import numpy as np
@@ -8,19 +13,24 @@ import numpy as np
 
 @lru_cache(maxsize=None)
 def _leggauss(n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Gauss-Legendre rule on [0, 1]. Do not modify the cached arrays."""
     points, weights = np.polynomial.legendre.leggauss(n)
     return 0.5 * (points + 1.0), 0.5 * weights
 
 def gauss_legendre_1d(n: int) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Gauss-Legendre quadrature points and weights on [0, 1] (cached).
+    """Gauss-Legendre quadrature points and weights on [0, 1].
 
-    Args:
-        n (int): Number of quadrature points.
+    Parameters
+    ----------
+    n : int
+        Number of quadrature points.
 
-    Returns:
-        points (np.ndarray): Quadrature points, shape (n,).
-        weights (np.ndarray): Quadrature weights (sum = 1), shape (n,).
+    Returns
+    -------
+    points : ndarray, shape (n,)
+        Quadrature points.
+    weights : ndarray, shape (n,)
+        Quadrature weights (sum 1).
     """
     points, weights = _leggauss(n)
     return points.copy(), weights.copy()    # callers may modify them
@@ -34,24 +44,22 @@ def map_to_physical_triangle_batch(xi_eta: np.ndarray,
                                    e1: np.ndarray,
                                    e2: np.ndarray) -> tuple[np.ndarray, 
                                                             np.ndarray]:
-    """
-    Vectorized mapping for K triangles at once.
+    """Map one reference rule to K triangles.
 
-    Args:
-        xi_eta (np.ndarray): Array of shape (Q, 2) representing the
-            quadrature points in barycentric coordinates.
-        v0 (np.ndarray): Array of shape (K, 3) representing the first
-            vertex of each triangle.
-        e1 (np.ndarray): Array of shape (K, 3) representing the edge
-            vector from v0 to v1 for each triangle.
-        e2 (np.ndarray): Array of shape (K, 3) representing the edge
-            vector from v0 to v2 for each triangle.
+    Parameters
+    ----------
+    xi_eta : ndarray, shape (Q, 2)
+        Reference coordinates of the quadrature points.
+    v0, e1, e2 : ndarray, shape (K, 3)
+        First vertex and edge vectors of the triangles.
 
-    Returns:
-        y (np.ndarray): Array of shape (K, Q, 3) representing the
-            quadrature points in physical coordinates.
-        a2 (np.ndarray): Array of shape (K,) representing the Jacobian
-            scale (||e1×e2||), i.e. twice the *physical* triangle area.
+    Returns
+    -------
+    y : ndarray, shape (K, Q, 3)
+        Physical quadrature points.
+    a2 : ndarray, shape (K,)
+        Twice the triangle areas (Jacobian). Multiply the reference weights by
+        it.
     """
     xi = xi_eta[:, 0][None, :]
     eta = xi_eta[:, 1][None, :]
@@ -66,16 +74,17 @@ def map_to_physical_triangle_batch(xi_eta: np.ndarray,
 # ============================================================================
 
 def shape_functions_P1(xi_eta: np.ndarray) -> np.ndarray:
-    """
-    Compute the P1 (linear) shape functions at given barycentric coordinates.
+    """P1 (linear) shape functions.
 
-    Args:
-        xi_eta (np.ndarray): Array of shape (N, 2) representing the 
-            barycentric coordinates (xi, eta) in the reference triangle.
+    Parameters
+    ----------
+    xi_eta : ndarray, shape (Q, 2)
+        Reference coordinates.
 
-    Returns:
-        N (np.ndarray): Array of shape (N, 3) representing the values of 
-            the three P1 shape functions at the given points.
+    Returns
+    -------
+    ndarray, shape (Q, 3)
+        Values of the three shape functions at the points.
     """
     N = np.empty((xi_eta.shape[0], 3), dtype=xi_eta.dtype)
     N[:,1] = xi_eta[:,0]
@@ -90,20 +99,25 @@ def shape_functions_P1(xi_eta: np.ndarray) -> np.ndarray:
 def standard_triangle_quad(order: int = 1,
                            ) -> tuple[np.ndarray, np.ndarray]:
     
-    """
-    Generate quadrature points and weights for a standard triangle.
-    The standard triangle has vertices at (0,0), (1,0), and (0,1).
+    """Standard quadrature rule on the reference triangle.
 
-    Args:
-        order (int, optional): Order of the quadrature. Supported orders are 
-            1, 3, and 7. Default is 1.
+    Parameters
+    ----------
+    order : {1, 3, 7}, default 1
+        Number Q of quadrature points. The rules are exact for polynomials of
+        degree 1, 2 and 5.
 
+    Returns
+    -------
+    quad_points : ndarray, shape (Q, 2)
+        Reference coordinates of the points.
+    quad_weights : ndarray, shape (Q,)
+        Quadrature weights (sum 0.5).
 
-    Returns:
-        quad_points (np.ndarray): Array of shape (N, 2) representing the 
-            quadrature points in barycentric coordinates.
-        quad_weights (np.ndarray): Array of shape (N,) representing the 
-            quadrature weights.
+    Raises
+    ------
+    ValueError
+        Unsupported number of points.
     """
     
     if order == 1:
@@ -147,22 +161,27 @@ def standard_triangle_quad(order: int = 1,
 
 def duffy_rule(n_leg: int = 8,
                sing_vert_int: int = 0) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Generate quadrature points and weights for a triangle using the Duffy 
-    transformation from a square.
+    """Duffy rule for integrands that are singular at a vertex.
 
-    Args:
-        n_leg (int, optional): Number of Gauss-Legendre points along one edge 
-            of the square. The total number of quadrature points is
-            N = n_leg**2. Default is 8.
-        sing_vert_int (int, optional): Vertex index (0, 1, or 2) where the
-            singularity is located. Default is 0.
+    Parameters
+    ----------
+    n_leg : int, default 8
+        Number of Gauss-Legendre points per direction. The rule has Q = n_leg²
+        points.
+    sing_vert_int : {0, 1, 2}, default 0
+        Vertex with the singularity.
 
-    Returns:
-        quad_points (np.ndarray): Array of shape (N, 2) representing the 
-            quadrature points in barycentric coordinates.
-        quad_weights (np.ndarray): Array of shape (N,) representing the 
-            quadrature weights.
+    Returns
+    -------
+    quad_points : ndarray, shape (Q, 2)
+        Reference coordinates of the points.
+    quad_weights : ndarray, shape (Q,)
+        Quadrature weights (sum 0.5).
+
+    Raises
+    ------
+    ValueError
+        Unknown vertex.
     """
     
     u, wu = gauss_legendre_1d(n_leg)
@@ -184,19 +203,24 @@ def duffy_rule(n_leg: int = 8,
 
 def permute_to_vertex(xi_eta: np.ndarray,
                       sing_vert_int: int) -> np.ndarray:
-    """
-    Permute the barycentric coordinates (xi, eta) to place the singularity
-    at the specified vertex.
+    """Move the singular vertex of a rule from vertex 0 to another vertex.
 
-    Args:
-        xi_eta (np.ndarray): Array of shape (N, 2) representing the 
-            barycentric coordinates (xi, eta).
-        sing_vert_int (int): Vertex index (0, 1, or 2) where the singularity 
-            is located.
+    Parameters
+    ----------
+    xi_eta : ndarray, shape (Q, 2)
+        Reference coordinates of a rule for vertex 0.
+    sing_vert_int : {0, 1, 2}
+        New singular vertex.
 
-    Returns:
-        xi_eta_perm (np.ndarray): Array of shape (N, 2) representing the 
-            permuted barycentric coordinates.
+    Returns
+    -------
+    ndarray, shape (Q, 2)
+        Permuted reference coordinates.
+
+    Raises
+    ------
+    ValueError
+        Unknown vertex.
     """
     
     if sing_vert_int == 0:
@@ -223,17 +247,25 @@ def map_to_physical_batch_rules(xi_eta: np.ndarray,
                                 w: np.ndarray) -> tuple[np.ndarray,
                                                         np.ndarray,
                                                         np.ndarray]:
-    """
-    Map per-element reference rules to physical space.
+    """Map a separate reference rule to each of K triangles.
 
-    Args:
-        xi_eta (np.ndarray): Reference points, shape (K, Q, 2).
-        v0, e1, e2 (np.ndarray): Triangle geometry, shape (K, 3).
-        w (np.ndarray): Reference weights, shape (K, Q).
+    Parameters
+    ----------
+    xi_eta : ndarray, shape (K, Q, 2)
+        Reference coordinates of the quadrature points.
+    v0, e1, e2 : ndarray, shape (K, 3)
+        First vertex and edge vectors of the triangles.
+    w : ndarray, shape (K, Q)
+        Reference weights.
 
-    Returns:
-        y (K, Q, 3) physical points, w_phys (K, Q) physical weights,
-        N (K, Q, 3) P1 shape functions at the points.
+    Returns
+    -------
+    y : ndarray, shape (K, Q, 3)
+        Physical quadrature points.
+    w_phys : ndarray, shape (K, Q)
+        Physical weights.
+    N : ndarray, shape (K, Q, 3)
+        P1 shape functions at the points.
     """
     xi = xi_eta[..., 0]
     eta = xi_eta[..., 1]

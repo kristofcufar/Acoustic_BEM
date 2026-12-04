@@ -1,9 +1,8 @@
-"""
-Regression tests: exterior Neumann problem on a unit sphere against the exact
-solution phi = h_n(kr) Y_n (n = 0 monopole, n = 1 dipole).
+"""Regression tests: exterior Neumann problem on a unit sphere.
 
-Covers the direct CBIE and the Burton-Miller formulation for continuous and
-discontinuous P1 elements.
+The exact solution is phi = h_n(kr) Y_n (n = 0 monopole, n = 1 dipole). Covers
+the direct and the Burton-Miller formulation for continuous and discontinuous
+P1 elements.
 """
 import numpy as np
 import pytest
@@ -133,9 +132,11 @@ def test_discontinuous(dc_errors, n, method):
 
 @pytest.mark.parametrize("kind", ["DC", "C_off_node"])
 def test_bm_convergence_rate(kind):
-    """Burton-Miller (alpha = i/k) converges O(h²): the error drops by
-    about 4 from level 2 to level 3 (h halves). DC with shift 0.5 and
-    continuous elements collocated at the vertices reach only ~2."""
+    """Burton-Miller (alpha = i/k) converges O(h²).
+
+    The error drops by about 4 from level 2 to level 3 (h halves). DC with
+    shift 0.5 and continuous elements collocated at the vertices reach only ~2.
+    """
     errs = {}
     for lv in (2, 3):
         mesh, solver, M, dof_pts = setup(kind, lv, backend="auto")
@@ -166,8 +167,11 @@ def test_continuous(c_errors, n, method):
 
 @pytest.mark.parametrize("kind", ["DC", "C_off_node"])
 def test_field_close_to_surface(kind):
-    """Near-singular quadrature in evaluate_field: at r = 1.02 (element size
-    ~0.16) the plain rule alone gives an error above 10 %."""
+    """Near-singular quadrature in evaluate_field.
+
+    At r = 1.02 (element size ~0.16) the plain rule alone gives an error above
+    10 %.
+    """
     mesh, solver, M, _ = setup(kind, 3, backend="auto")
     ka = mesh.k
     mesh.Neumann_BC = ka * hn(1, ka, True) * Y(1, mesh.mesh_nodes)
@@ -187,9 +191,11 @@ def test_field_close_to_surface(kind):
 
 
 def test_regularized_alpha():
-    """alpha="regularized" keeps BM at the direct level at low ka on an
-    irregular mesh (i/k does not) and still removes the resonance at
-    ka = pi."""
+    """alpha="regularized" works at low ka and at a resonance.
+
+    It keeps BM at the direct level at low ka on an irregular mesh (i/k does
+    not) and still removes the resonance at ka = pi.
+    """
     V, F = icosphere(3)
     h = np.linalg.norm(V[F[:, 0]] - V[F[:, 1]], axis=1).mean()
     V = V + 0.25 * h * np.random.default_rng(4).normal(size=V.shape) / 3**0.5

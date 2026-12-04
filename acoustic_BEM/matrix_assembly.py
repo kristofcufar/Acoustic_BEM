@@ -1,3 +1,4 @@
+"""Assembly of the collocation matrices."""
 import threading
 
 import numpy as np
@@ -26,13 +27,7 @@ BACKENDS = ("auto", "numba", "numpy")
 
 
 def _resolve_backend(backend: str) -> str:
-    """
-    "auto" -> "numba" if numba is installed, else "numpy".
-
-    Raises:
-        ValueError: Unknown backend name.
-        ImportError: backend="numba" but numba is not installed.
-    """
+    """Replace "auto" by "numba" if it is installed, else by "numpy"."""
     if backend not in BACKENDS:
         raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
     if backend == "auto":
@@ -45,10 +40,7 @@ def _resolve_backend(backend: str) -> str:
 
 def _near_elements(integrator, m, grad_N, local, ops, x, n_x, near,
                    y_reg, w_reg, N_reg, own=-1) -> None:
-    """
-    Add the near elements of one row to ``local`` (closed-form rule).
-    ``own`` is the element containing x.
-    """
+    """Add the near elements of one row to ``local``; ``own`` contains x."""
     res = integrator.near_block(ops, x, n_x, y_reg[near], w_reg[near], N_reg,
                                 m.v0[near], m.e1[near], m.e2[near],
                                 m.n_hat[near], grad_N[near],
@@ -58,16 +50,11 @@ def _near_elements(integrator, m, grad_N, local, ops, x, n_x, near,
 
 
 class _CollocationAssembler:
-    """
-    Common part of the collocation assemblers: options, quadrature data,
-    frequency changes and the choice of the backend.
+    """Common part of the collocation assemblers.
 
-    Operators: single layer ``S``, double layer ``D``, adjoint double layer
-    ``Kp`` and the regularised hypersingular operator ``NReg``.
-
-    Attributes:
-        kind (str): Row kernel: "c", "off_node" or "dc".
-        num_dofs (int): Size of the (square) operator matrices.
+    Holds the options and the quadrature data, changes the frequency and
+    selects the backend. ``kind`` names the row kernel: "c", "off_node" or
+    "dc".
     """
     kind: str
 
@@ -93,47 +80,80 @@ class _CollocationAssembler:
         self._pack = None                # numba packed arrays (lazy)
 
     def set_k(self, k: float) -> None:
-        """Set a new wavenumber (frequency sweeps). Geometry is reused."""
+        """Set a new wavenumber and reuse the geometry (frequency sweeps).
+
+        Parameters
+        ----------
+        k : float
+            Wavenumber.
+
+        Notes
+        -----
+        This also changes the mesh and the integrator, which other assemblers
+        may share. Boundary data and matrices assembled before stay as they
+        are: assemble again, and update boundary data that depend on the
+        frequency.
+        """
         self.integrator.k = k
         self.mesh.k = k
         self.mesh.frequency = k * self.mesh.c0 / (2.0 * np.pi)
 
     def set_frequency(self, frequency: float) -> None:
-        """Set a new frequency in Hz (frequency sweeps)."""
+        """Set a new frequency and reuse the geometry (see ``set_k``).
+
+        Parameters
+        ----------
+        frequency : float
+            Frequency in Hz.
+        """
         self.set_k(2.0 * np.pi * frequency / self.mesh.c0)
 
     def assemble(self, operator: str, verbose: bool = True) -> np.ndarray:
-        """
-        Assemble the collocation matrix for one boundary operator.
+        """Assemble the matrix of one boundary operator.
 
-        Args:
-            operator (str): One of {"S", "D", "Kp", "NReg"}.
-            verbose (bool): Show progress bar if True.
+        Parameters
+        ----------
+        operator : {"S", "D", "Kp", "NReg"}
+            Operator (see ``ElementIntegratorCollocation``).
+        verbose : bool, default True
+            Show a progress bar.
 
-        Returns:
-            np.ndarray: Dense matrix of shape (num_dofs, num_dofs).
+        Returns
+        -------
+        ndarray, shape (num_dofs, num_dofs)
+            Dense complex matrix.
+
+        Raises
+        ------
+        ValueError
+            See ``assemble_many``.
         """
         return self.assemble_many((operator,), verbose=verbose)[operator]
 
     def assemble_many(self,
                       ops: tuple[str, ...] = ("S", "D", "Kp", "NReg"),
                       verbose: bool = True) -> dict[str, np.ndarray]:
-        """
-        Assemble several operator matrices in one pass.
+        """Assemble several operator matrices in one pass.
 
-        Per collocation point, r, G and dG/dr are evaluated once for all
-        requested operators.
+        r, G and dG/dr are computed once and shared by the operators.
 
-        Args:
-            ops (tuple[str, ...]): Subset of {"S", "D", "Kp", "NReg"}.
-            verbose (bool): Show progress bar if True.
+        Parameters
+        ----------
+        ops : tuple of str, default ("S", "D", "Kp", "NReg")
+            Operators (see ``ElementIntegratorCollocation``).
+        verbose : bool, default True
+            Show a progress bar.
 
-        Returns:
-            dict[str, np.ndarray]: Operator -> (num_dofs, num_dofs) matrix.
+        Returns
+        -------
+        dict of str to ndarray, shape (num_dofs, num_dofs)
+            Dense complex matrix of each operator.
 
-        Raises:
-            ValueError: Unknown operator, or the integrator and the mesh have
-                different wavenumbers.
+        Raises
+        ------
+        ValueError
+            Unknown operator, or the integrator and the mesh have different
+            wavenumbers.
         """
         ops = tuple(dict.fromkeys(ops))
         bad = [op for op in ops if op not in OPERATORS]
@@ -148,8 +168,7 @@ class _CollocationAssembler:
         return self._assemble_numpy(ops, verbose)
 
     def _assemble_numba(self, ops, verbose) -> dict[str, np.ndarray]:
-        """
-        Run the numba row kernel in a worker thread.
+        """Run the numba row kernel in a worker thread.
 
         The kernel (compiled with ``nogil=True``) runs over all rows at once,
         and this thread polls the per-row ``done`` flags to drive tqdm.
@@ -189,11 +208,44 @@ class _CollocationAssembler:
         return result
 
     def _assemble_numpy(self, ops, verbose) -> dict[str, np.ndarray]:
+        """Assemble with NumPy (reference path); defined by the subclasses."""
         raise NotImplementedError
 
 
 class ContinuousAssembler(_CollocationAssembler):
-    """Collocation BEM assembler for continuous P1 elements."""
+    """Collocation assembler for continuous P1 elements.
+
+    Parameters
+    ----------
+    mesh : ContinuousP1Mesh or Mesh
+        Element mesh. A bare ``Mesh`` is wrapped with the default options.
+    integrator : ElementIntegratorCollocation
+        Element integrator, with the same wavenumber as the mesh.
+    quad_order : {1, 3, 7}, default 7
+        Number of points of the standard triangle rule.
+    near_threshold : float, default 2.0
+        Elements whose centroid is closer than this factor times their longest
+        edge are integrated with the near-singular rule.
+    backend : {"auto", "numba", "numpy"}, default "auto"
+        "numba" uses compiled multi-core kernels (extra
+        ``acoustic-BEM[fast]``), "numpy" the reference path. "auto" uses numba
+        if it is installed.
+    n_threads : int, optional
+        Number of threads of the numba backend, limited to the maximum of
+        numba. By default numba's own setting (all cores).
+
+    Attributes
+    ----------
+    num_dofs : int
+        Number of rows and columns of the matrices.
+
+    Raises
+    ------
+    ValueError
+        Unknown backend.
+    ImportError
+        ``backend="numba"``, but numba is not installed.
+    """
 
     def __init__(self,
                  mesh: ContinuousP1Mesh | Mesh,
@@ -202,25 +254,6 @@ class ContinuousAssembler(_CollocationAssembler):
                  near_threshold: float = 2.0,
                  backend: str = "auto",
                  n_threads: int | None = None):
-        """
-        Args:
-            mesh (ContinuousP1Mesh | Mesh): Element mesh. A bare ``Mesh`` is
-                wrapped with the default options.
-            integrator (ElementIntegratorCollocation): Local integration
-                engine.
-            quad_order (int, optional): Number of points (1, 3 or 7) of the
-                standard triangle rule. Defaults to 7.
-            near_threshold (float, optional): Elements whose centroid is
-                closer than this factor times the element size are
-                integrated with the near-singular rule. Defaults to 2.0.
-            backend (str, optional): "auto" (default), "numba" or "numpy".
-                "auto" uses the compiled multi-core numba kernels when numba
-                is installed (extra ``acoustic-BEM[fast]``) and the NumPy
-                reference path otherwise.
-            n_threads (int | None, optional): Number of threads for the
-                numba backend. None (default) uses numba's setting (all
-                cores).
-        """
         if isinstance(mesh, Mesh):
             mesh = ContinuousP1Mesh(mesh)
         super().__init__(mesh, integrator, quad_order, near_threshold,
@@ -228,18 +261,18 @@ class ContinuousAssembler(_CollocationAssembler):
         self.kind = "c"
         if mesh.off_node_mesh is not None:
             # Off-node collocation uses the discontinuous row assembly. The
-            # Maue edge terms cancel between elements for a continuous field.
+            # edge terms cancel between elements for a continuous field.
             self.kind = "off_node"
             self._off_node = DiscontinuousAssembler(
                 mesh.off_node_mesh, integrator, quad_order=quad_order,
-                near_threshold=near_threshold, maue_edge_terms=False,
+                near_threshold=near_threshold, edge_terms=False,
                 backend="numpy")
 
     def _assemble_numpy(self, ops, verbose) -> dict[str, np.ndarray]:
-        """
-        Near elements use closed-form integrals of the singular part, singular
-        ones the Duffy rule. Element contributions are scattered to the nodes
-        with bincount.
+        """Assemble with NumPy (reference path).
+
+        Elements around the node use the Duffy rule (K' is zero there), near
+        elements the closed-form rule and all others the standard rule.
         """
         if self.kind == "off_node":
             return self._assemble_off_node(ops, verbose)
@@ -318,9 +351,43 @@ class ContinuousAssembler(_CollocationAssembler):
 
 
 class DiscontinuousAssembler(_CollocationAssembler):
-    """
-    Collocation BEM assembler for discontinuous P1 elements. The collocation
-    points lie inside the elements, so no Duffy rule is needed.
+    """Collocation assembler for discontinuous P1 elements.
+
+    The collocation points lie inside the elements, so no Duffy rule is needed.
+
+    Parameters
+    ----------
+    mesh : DiscontinuousP1Mesh
+        Element mesh.
+    integrator : ElementIntegratorCollocation
+        Element integrator, with the same wavenumber as the mesh.
+    quad_order : {1, 3, 7}, default 7
+        Number of points of the standard triangle rule.
+    near_threshold : float, default 2.0
+        Elements whose centroid is closer than this factor times their longest
+        edge are integrated with the near-singular rule.
+    edge_terms : bool, default True
+        Add the edge line integrals from the integration by parts to NReg. They
+        do not cancel between elements for discontinuous fields.
+    backend : {"auto", "numba", "numpy"}, default "auto"
+        "numba" uses compiled multi-core kernels (extra
+        ``acoustic-BEM[fast]``), "numpy" the reference path. "auto" uses numba
+        if it is installed.
+    n_threads : int, optional
+        Number of threads of the numba backend, limited to the maximum of
+        numba. By default numba's own setting (all cores).
+
+    Attributes
+    ----------
+    num_dofs : int
+        Number of rows and columns of the matrices.
+
+    Raises
+    ------
+    ValueError
+        Unknown backend.
+    ImportError
+        ``backend="numba"``, but numba is not installed.
     """
     kind = "dc"
 
@@ -329,32 +396,17 @@ class DiscontinuousAssembler(_CollocationAssembler):
                  integrator: ElementIntegratorCollocation,
                  quad_order: int = 7,
                  near_threshold: float = 2.0,
-                 maue_edge_terms: bool = True,
+                 edge_terms: bool = True,
                  backend: str = "auto",
                  n_threads: int | None = None):
-        """
-        Args:
-            mesh (DiscontinuousP1Mesh): Discontinuous element mesh.
-            maue_edge_terms (bool): Add the element-edge line integrals of
-                the Maue regularisation to NReg. They do not cancel between
-                elements for discontinuous fields. Default True.
-            Others: see ``ContinuousAssembler``.
-        """
         super().__init__(mesh, integrator, quad_order, near_threshold,
                          backend, n_threads)
-        self.maue_edge_terms = maue_edge_terms
-        if maue_edge_terms:
+        self.edge_terms = edge_terms
+        if edge_terms:
             self._build_edge_table()
 
     def _assemble_numpy(self, ops, verbose) -> dict[str, np.ndarray]:
-        """
-        Element treatment per collocation point x:
-            - near elements, including the one that contains x: closed-form
-              integrals of the singular part, standard rule for the smooth
-              remainder;
-            - regular elements: standard triangle quadrature;
-            - NReg: Maue edge line integrals on all elements.
-        """
+        """Assemble with NumPy (reference path, see ``iter_rows``)."""
         A = {op: np.zeros((self.num_dofs, self.num_dofs),
                           dtype=np.complex128) for op in ops}
         for row, local in self.iter_rows(ops, verbose):
@@ -363,10 +415,26 @@ class DiscontinuousAssembler(_CollocationAssembler):
         return A
 
     def iter_rows(self, ops: tuple[str, ...], verbose: bool = True):
-        """
-        Yield (row, local) per collocation point (NumPy path), with
-        local[op] the element contributions, shape (Ne, 3). The arrays are
-        reused: consume them before the next iteration.
+        """Compute the matrix rows one by one (NumPy path).
+
+        Near elements, including the one that contains the collocation point,
+        use the closed-form rule and all others the standard rule. NReg also
+        gets the edge terms if ``edge_terms`` is set.
+
+        Parameters
+        ----------
+        ops : tuple of str
+            Operators (see ``ElementIntegratorCollocation``).
+        verbose : bool, default True
+            Show a progress bar.
+
+        Yields
+        ------
+        row : int
+            Index of the collocation point.
+        local : dict of str to ndarray, shape (M, 3)
+            Element contributions of each operator. The arrays are reused:
+            consume them before the next iteration.
         """
         m = self.mesh
         em = self.element_mesh
@@ -374,7 +442,7 @@ class DiscontinuousAssembler(_CollocationAssembler):
         thr = self.near_threshold * m.char_length
         grad_N = self._grad_N
         local = {op: np.zeros((Ne, 3), dtype=np.complex128) for op in ops}
-        edges = "NReg" in ops and self.maue_edge_terms
+        edges = "NReg" in ops and self.edge_terms
 
         for row in tqdm(range(self.num_dofs),
                         desc=f"Assembling {'/'.join(ops)} (discontinuous)",
@@ -405,7 +473,7 @@ class DiscontinuousAssembler(_CollocationAssembler):
                 for op in ops:
                     local[op][reg] = res[op]
 
-            # Maue edge terms (NReg)
+            # edge terms (NReg)
             if edges:
                 if near_all.size:
                     local["NReg"][near_all] += self._edge(x, n_x, near_all,
@@ -416,13 +484,12 @@ class DiscontinuousAssembler(_CollocationAssembler):
             yield row, local
 
     def _build_edge_table(self, n_gauss: int = 6) -> None:
-        """
-        Unique-edge data for the Maue edge integrals on regular elements.
+        """Unique-edge data for the edge integrals on regular elements.
 
         Each interior edge is shared by two elements, which traverse it in
-        opposite directions. The line integral is computed once per unique
-        edge (canonical direction: lower -> higher node index) and the
-        orientation is applied when it is scattered to the elements.
+        opposite directions. The line integral is computed once per unique edge
+        (from the lower to the higher node index), and the orientation is
+        applied when it is scattered to the elements.
         """
         m = self.mesh
         conn = m.mesh_elements
@@ -453,13 +520,9 @@ class DiscontinuousAssembler(_CollocationAssembler):
         self._eu_s = g_s
 
     def _edge_regular_all(self, x: np.ndarray, n_x: np.ndarray) -> np.ndarray:
-        """
-        Maue edge integrals with the regular Gauss rule for all elements.
+        """Edge integrals with the regular Gauss rule, shape (M, 3).
 
-        Uses d·(t x n_x) = t·(n_x x x) - (y x t)·n_x with d = x - y.
-
-        Returns:
-            np.ndarray: Element contributions, shape (Ne, 3).
+        Uses d·(t × n_x) = t·(n_x × x) - (y × t)·n_x with d = x - y.
         """
         k = self.integrator.k
         d = x[None, None, :] - self._eu_y
@@ -478,10 +541,10 @@ class DiscontinuousAssembler(_CollocationAssembler):
 
     def _edge(self, x: np.ndarray, n_x: np.ndarray, elems: np.ndarray,
               near: bool) -> np.ndarray:
-        """Maue edge line integrals for NReg, shape (len(elems), 3)."""
-        return self.integrator.maue_edge_terms(x, n_x,
-                                               self.mesh.v0[elems],
-                                               self.mesh.e1[elems],
-                                               self.mesh.e2[elems],
-                                               near=near,
-                                               n_gauss=10 if near else 6)
+        """Edge integrals for the elements ``elems``, shape (K, 3)."""
+        return self.integrator.edge_terms(x, n_x,
+                                          self.mesh.v0[elems],
+                                          self.mesh.e1[elems],
+                                          self.mesh.e2[elems],
+                                          near=near,
+                                          n_gauss=10 if near else 6)

@@ -1,3 +1,4 @@
+"""Boundary integrals over single elements (NumPy reference path)."""
 import numpy as np
 
 from acoustic_BEM.analytic import green_remainder, singular_part
@@ -8,14 +9,17 @@ OPERATORS = ("S", "D", "Kp", "NReg")
 
 
 def p1_gradients(v0: np.ndarray, e1: np.ndarray, e2: np.ndarray) -> np.ndarray:
-    """
-    Surface gradients of the three P1 shape functions on flat triangles.
+    """Surface gradients of the three P1 shape functions on flat triangles.
 
-    Args:
-        v0, e1, e2 (np.ndarray): Triangle geometry, shape (K, 3).
+    Parameters
+    ----------
+    v0, e1, e2 : ndarray, shape (K, 3)
+        First vertex and edge vectors of the triangles.
 
-    Returns:
-        np.ndarray: Gradients, shape (K, 3, 3) [element, function, xyz].
+    Returns
+    -------
+    ndarray, shape (K, 3, 3)
+        Gradients [element, function, xyz].
     """
     G11 = np.einsum("ki,ki->k", e1, e1)
     G12 = np.einsum("ki,ki->k", e1, e2)
@@ -31,58 +35,78 @@ def p1_gradients(v0: np.ndarray, e1: np.ndarray, e2: np.ndarray) -> np.ndarray:
 
 
 class ElementIntegratorCollocation:
-    """
-    Boundary integrals over blocks of flat P1 elements for one collocation
-    point x, with the Helmholtz kernel G:
+    """Boundary integrals over flat P1 elements for one collocation point x.
 
-        S    : ∫ G N_j dS                  (single layer)
-        D    : ∫ ∂G/∂n_y N_j dS            (double layer)
-        Kp   : ∫ ∂G/∂n_x N_j dS            (adjoint double layer)
-        NReg : ∫ ∂²G/(∂n_x ∂n_y) N_j dS    (hypersingular),
-               in the regularised form of Maue,
-               ∫ k² (n_x·n_y) G N_j - (n_x × ∇_y G)·(n_y × ∇_Γ N_j) dS
+    Parameters
+    ----------
+    k : float
+        Wavenumber.
+
+    Notes
+    -----
+    Operators, with the Green's function G and the shape functions N_j::
+
+        S    : ∫ G N_j dS                  single layer
+        D    : ∫ ∂G/∂n_y N_j dS            double layer
+        Kp   : ∫ ∂G/∂n_x N_j dS            adjoint double layer K'
+        NReg : ∫ ∂²G/(∂n_x ∂n_y) N_j dS    hypersingular operator N
+
+    NReg is evaluated in a less singular form, obtained with integration by
+    parts::
+
+        ∫ k² (n_x·n_y) G N_j - (n_x × ∇_y G)·(n_y × ∇_Γ N_j) dS
+
+    On a single element, the two forms differ by line integrals along its edges
+    (``edge_terms``). These cancel between neighbouring elements only for
+    continuous fields.
     """
 
     def __init__(self, k: float):
-        """
-        Initialize the element integrator.
-
-        Args:
-            k: Wavenumber for Helmholtz kernel.
-        """
         self.k = k
 
-    def maue_edge_terms(self,
-                        x: np.ndarray,
-                        x_normal: np.ndarray,
-                        y_v0: np.ndarray,
-                        y_e1: np.ndarray,
-                        y_e2: np.ndarray,
-                        near: bool = False,
-                        n_gauss: int = 6) -> np.ndarray:
-        """
-        Edge line integrals of the Maue (Stokes) regularisation of N.
+    def edge_terms(self,
+                   x: np.ndarray,
+                   x_normal: np.ndarray,
+                   y_v0: np.ndarray,
+                   y_e1: np.ndarray,
+                   y_e2: np.ndarray,
+                   near: bool = False,
+                   n_gauss: int = 6) -> np.ndarray:
+        """Edge line integrals from the integration by parts in NReg.
 
-        Integrating by parts on a single flat element T gives
-            ∫_T φ (n_y × ∇_y)·W dS = ∮_∂T φ W·t dl - ∫_T W·(n_y × ∇_Γ φ) dS,
-        with W = n_x × ∇_y G. For continuous φ the line integrals cancel
-        between neighbouring elements. For discontinuous elements they do
-        not, and this function returns them:
-            E_j = ∮_∂T N_j(y) ∇_y G(x, y)·(t × n_x) dl,
-        where t is the edge tangent, counter-clockwise about n_y
-        (v0 → v1 → v2).
+        Parameters
+        ----------
+        x : ndarray, shape (3,)
+            Collocation point.
+        x_normal : ndarray, shape (3,)
+            Normal at x.
+        y_v0, y_e1, y_e2 : ndarray, shape (K, 3)
+            First vertex and edge vectors of the triangles.
+        near : bool, default False
+            Split each edge around the foot of the perpendicular from x, with
+            Gauss rules graded to the distance. Use it for elements close to x.
+        n_gauss : int, default 6
+            Gauss points per edge, or per part of a split edge.
 
-        Args:
-            x (np.ndarray): Collocation point, shape (3,).
-            x_normal (np.ndarray): Normal at x, shape (3,).
-            y_v0, y_e1, y_e2 (np.ndarray): Element geometry, shape (K, 3).
-            near (bool): If True, each edge is split around the foot of the
-                perpendicular from x, with Gauss rules graded to the
-                distance. Use for elements close to x.
-            n_gauss (int): Gauss points per (sub)interval.
+        Returns
+        -------
+        ndarray, shape (K, 3)
+            Edge contributions E_j.
 
-        Returns:
-            np.ndarray: Edge contributions, shape (K, 3).
+        Notes
+        -----
+        Integration by parts on a flat element T, with W = n_x × ∇_y G, gives
+        ::
+
+            ∫_T φ (n_y × ∇_y)·W dS = ∮_∂T φ W·t dl - ∫_T W·(n_y × ∇_Γ φ) dS
+
+        For continuous φ the line integrals cancel between neighbouring
+        elements. For discontinuous elements they do not. This method returns
+        them::
+
+            E_j = ∮_∂T N_j(y) ∇_y G(x, y)·(t × n_x) dl
+
+        The edge tangent t runs counter-clockwise about n_y (v0, v1, v2).
         """
         K = len(y_v0)
         verts = np.stack([y_v0, y_v0 + y_e1, y_v0 + y_e2], axis=1)  # (K,3,3)
@@ -134,28 +158,41 @@ class ElementIntegratorCollocation:
                     n_y: np.ndarray,
                     grad_N: np.ndarray | None = None,
                     remainder: bool = False) -> dict[str, np.ndarray]:
-        """
-        Several boundary operators on a block of K elements in one pass.
+        """Several operators on K elements in one pass.
 
         r, G and dG/dr are computed once and shared.
 
-        Args:
-            ops: Any subset of {"S", "D", "Kp", "NReg"}.
-            x (np.ndarray): Collocation point, shape (3,).
-            n_x (np.ndarray): Normal at x, shape (3,).
-            y (np.ndarray): Physical quadrature points, shape (K, Q, 3).
-            w (np.ndarray): Physical weights, shape (K, Q).
-            N (np.ndarray): Shape functions, shape (Q, 3) (shared rule) or
-                (K, Q, 3) (per-element rule).
-            n_y (np.ndarray): Element normals, shape (K, 3).
-            grad_N (np.ndarray | None): Surface gradients of the P1 shape
-                functions, shape (K, 3, 3) [element, function, xyz].
-                Required for "NReg".
-            remainder (bool): Use only the smooth part of G (see
-                ``near_block``).
+        Parameters
+        ----------
+        ops : tuple of str
+            Any subset of {"S", "D", "Kp", "NReg"}.
+        x : ndarray, shape (3,)
+            Collocation point.
+        n_x : ndarray, shape (3,)
+            Normal at x.
+        y : ndarray, shape (K, Q, 3)
+            Physical quadrature points.
+        w : ndarray, shape (K, Q)
+            Physical weights.
+        N : ndarray, shape (Q, 3) or (K, Q, 3)
+            Shape functions at the points, for a shared rule or one rule per
+            element.
+        n_y : ndarray, shape (K, 3)
+            Unit element normals.
+        grad_N : ndarray, shape (K, 3, 3), optional
+            P1 surface gradients [element, function, xyz]. Required for "NReg".
+        remainder : bool, default False
+            Use only the smooth remainder of G (see ``near_block``).
 
-        Returns:
-            dict[str, np.ndarray]: Operator -> local rows, shape (K, 3).
+        Returns
+        -------
+        dict of str to ndarray, shape (K, 3)
+            Element contributions of each operator.
+
+        Raises
+        ------
+        ValueError
+            Unknown operator, or "NReg" without ``grad_N``.
         """
         k = self.k
         d = x[None, None, :] - y
@@ -217,19 +254,39 @@ class ElementIntegratorCollocation:
                    grad_N: np.ndarray,
                    in_plane: np.ndarray | bool = False
                    ) -> dict[str, np.ndarray]:
-        """
-        Operators S, D, Kp, NReg on K elements close to (or containing) x.
+        """Several operators on K elements close to x, or containing x.
 
-        The singular part of G is integrated exactly (``analytic.py``), the
-        smooth remainder with the standard rule ``y, w, N``.
+        The singular part of G is integrated exactly
+        (``analytic.singular_part``), the smooth remainder with the standard
+        rule.
 
-        Args:
-            in_plane (bool | np.ndarray): True for the element that contains
-                x in its interior, shape (K,).
-            Others: see :meth:`fused_block`.
+        Parameters
+        ----------
+        ops : tuple of str
+            Any subset of {"S", "D", "Kp", "NReg"}.
+        x : ndarray, shape (3,)
+            Collocation point.
+        n_x : ndarray, shape (3,)
+            Normal at x.
+        y : ndarray, shape (K, Q, 3)
+            Physical points of the standard rule.
+        w : ndarray, shape (K, Q)
+            Physical weights.
+        N : ndarray, shape (Q, 3)
+            Shape functions at the points.
+        v0, e1, e2 : ndarray, shape (K, 3)
+            First vertex and edge vectors of the triangles.
+        n_y : ndarray, shape (K, 3)
+            Unit element normals.
+        grad_N : ndarray, shape (K, 3, 3)
+            P1 surface gradients [element, function, xyz].
+        in_plane : bool or ndarray of bool, shape (K,), default False
+            True for the element that contains x in its interior.
 
-        Returns:
-            dict[str, np.ndarray]: Operator -> local rows, shape (K, 3).
+        Returns
+        -------
+        dict of str to ndarray, shape (K, 3)
+            Element contributions of each operator.
         """
         out = self.fused_block(ops, x, n_x, y, w, N, n_y, grad_N,
                                remainder=True)

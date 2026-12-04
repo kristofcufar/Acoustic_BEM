@@ -1,29 +1,57 @@
+"""Surface mesh of the complete acoustic problem."""
 import numpy as np
 
 from acoustic_BEM.geometry import Body, Field, TriangleSurface
 
 
 class Mesh(TriangleSurface):
-    """Surface mesh of one or more bodies in an acoustic medium."""
+    """Surface mesh of one or more bodies in an acoustic medium.
+
+    The attributes of the surface geometry are listed in ``TriangleSurface``.
+
+    Parameters
+    ----------
+    source_object : Body
+        Main body, with a frequency and a boundary condition.
+    peripheral_objects : list of Body, or None
+        Additional bodies. If the source object has Neumann data, bodies
+        without a boundary condition are rigid (q = 0). If it has Dirichlet
+        data, every body needs Dirichlet data.
+    field : Field
+        Properties of the medium.
+
+    Attributes
+    ----------
+    frequency : float
+        Frequency in Hz.
+    k : float
+        Wavenumber.
+    c0 : float
+        Speed of sound in m/s.
+    rho0 : float
+        Density in kg/m³.
+    Neumann_BC : ndarray, shape (N,), or None
+        Normal derivative of the pressure at the nodes of all bodies.
+    Dirichlet_BC : ndarray, shape (N,), or None
+        Pressure at the nodes of all bodies.
+    node_in_el : list of ndarray
+        Indices of the elements around each node.
+    jump_coefficients : ndarray, shape (N,)
+        Free-term coefficients C of the boundary integral equation at the
+        nodes.
+
+    Raises
+    ------
+    ValueError
+        The source object has no frequency or no boundary condition, one body
+        has both Neumann and Dirichlet data, or only some bodies have Dirichlet
+        data.
+    """
 
     def __init__(self,
                  source_object: Body,
                  peripheral_objects: list[Body] | None,
                  field: Field):
-        """
-        Merge the bodies into one mesh and compute its geometry.
-
-        Args:
-            source_object (Body): Main body, with a frequency and a boundary
-                condition.
-            peripheral_objects (list[Body] | None): Additional bodies. Bodies
-                without a boundary condition are rigid (zero Neumann data).
-            field (Field): Properties of the medium.
-
-        Raises:
-            ValueError: The source object has no frequency or no boundary
-                condition, or the bodies mix Neumann and Dirichlet data.
-        """
         if not source_object.frequency:
             raise ValueError("Source object must have a defined frequency of "
                              "oscillation.")
@@ -72,23 +100,17 @@ class Mesh(TriangleSurface):
         return None, np.concatenate([b.Dirichlet_BC for b in bodies])
 
     def _compute_jump_coefficients(self) -> np.ndarray:
-        """
-        Compute jump coefficients C(x) for the double-layer operator. Uses the
-        Van Oosterom and Strackee method to compute the solid angle.
+        """Free-term coefficients C(x) at the nodes, shape (N,).
 
-        For each node, compute the interior solid angle Ω_int(x) of the body
-        at x (the solid angle subtended by the adjacent triangles, seen from
-        a point just outside the surface). For the exterior problem the free
-        term of the CBIE (D - C) φ = S q is
+        The equation of the exterior problem is (D - C) φ = S q, with ::
 
-            C(x) = 1 - Ω_int(x) / (4π),
+            C(x) = 1 - Ω_int(x) / (4π)
 
-        consistent with the principal value of D on flat facets
-        (D·1 = -Ω_int/(4π) for Laplace). For smooth closed surfaces this
-        tends to 0.5. At convex vertices of a faceted mesh it is > 0.5.
-
-        Returns:
-            np.ndarray: Jump coefficients, shape (num_nodes,).
+        Ω_int is the interior solid angle of the body at node x. It is the
+        solid angle of the adjacent triangles, seen from a point just outside
+        the surface (method of Van Oosterom and Strackee). This agrees with the
+        principal value of D on flat facets: D·1 = -Ω_int / (4π) for Laplace. C
+        tends to 0.5 for smooth surfaces and is above 0.5 at convex vertices.
         """
         conn = self.mesh_elements
         # Offset of the observation point, relative to the local element size
